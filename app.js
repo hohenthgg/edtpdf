@@ -42,10 +42,8 @@
     confirmMessage: $('#confirmMessage'),
     confirmOkBtn: $('#confirmOkBtn'),
     pageFloatToolbar: $('#pageFloatToolbar'),
-    noSelectionHint: $('#noSelectionHint'),
-    selectionControls: $('#selectionControls'),
-    marginPreset: $('#marginPreset'),
-    lineHeightSelect: $('#lineHeightSelect')
+    formatBar: $('#formatBar'),
+    documentTitle: $('#documentTitle')
   };
 
   let state = createEmptyState();
@@ -69,7 +67,6 @@
   let pdfRerenderTimer = null;
   const textModels = new WeakMap(); // pdfDocument → Map(página original → linhas e parágrafos detectados)
   const sourceCanvases = new WeakMap(); // .paper → desenho original do PDF.js, antes do reflow
-  const reflowFrames = new Map();
   const pendingReflow = new Set(); // elementos ainda sendo medidos na conversão
   const continuationWarned = new Set();
   let reflowObserver = null;
@@ -298,24 +295,22 @@
     const hasDocument = state.pages.length > 0;
     dom.app.classList.toggle('no-document', !hasDocument);
     dom.app.classList.toggle('has-document', hasDocument);
-    dom.documentSubtitle.textContent = hasDocument ? (state.title || state.fileName || 'documento') : 'editor local de PDF e A4';
+    dom.documentTitle.textContent = hasDocument ? (state.title || state.fileName || 'Documento') : 'Natural PDF Studio';
+    dom.documentSubtitle.textContent = hasDocument ? `${state.pages.length} página${state.pages.length === 1 ? '' : 's'} · clique no texto para editar` : 'editor de PDF no navegador';
     dom.pageCountLabel.textContent = String(state.pages.length);
-    setMode(state.mode || 'edit', false);
+    setMode('edit', false);
   }
 
+  // Não há mais modos: o texto da página é selecionável e um clique o edita.
   function setMode(mode, save = true) {
-    state.mode = mode === 'read' ? 'read' : 'edit';
-    document.body.classList.toggle('read-mode', state.mode === 'read');
-    document.body.classList.toggle('edit-mode', state.mode === 'edit');
-    $('#readModeBtn').classList.toggle('active', state.mode === 'read');
-    $('#editModeBtn').classList.toggle('active', state.mode === 'edit');
-
-    $$('.flow-editor').forEach(editor => editor.contentEditable = state.mode === 'edit' ? 'true' : 'false');
-    $$('.editor-element[data-type="text"] .element-body').forEach(editor => editor.contentEditable = state.mode === 'edit' ? 'true' : 'false');
-
-    if (state.mode === 'read') clearSelection();
+    state.mode = 'edit';
+    document.body.classList.add('edit-mode');
+    document.body.classList.remove('read-mode');
+    $$('.flow-editor').forEach(editor => { editor.contentEditable = 'true'; });
+    $$('.editor-element[data-type="text"] .element-body').forEach(editor => { editor.contentEditable = 'true'; });
     if (save) scheduleSessionSave();
   }
+
 
   function setZoom(value) {
     state.zoom = clamp(Number(value) || 1, 0.4, 2.2);
@@ -334,6 +329,9 @@
 
   function renderDocument(options = {}) {
     disconnectObservers();
+    flowTouched.clear();
+    flowViews.clear();
+    hideFormatBar();
     dom.pagesHost.innerHTML = '';
     dom.pageList.innerHTML = '';
     selectedElementId = null;
@@ -354,6 +352,26 @@
     if (state.currentPageId && options.scrollToCurrent !== false) {
       requestAnimationFrame(() => scrollToPage(state.currentPageId, false));
     }
+    if (pdfDocument && state.pages.some(page => pageHasReflow(page) || page.type === 'continuation')) scheduleFlowLayout();
+  }
+
+  // Projetos e sessões salvos pela versão anterior: blocos de um parágrafo só.
+  function normalizeLoadedState(loaded) {
+    loaded.mode = 'edit';
+    loaded.pages.forEach(page => {
+      page.elements ||= [];
+      page.thumb = null;
+      page.elements.forEach(element => {
+        const flow = element.reflow;
+        if (!flow || flow.paras) return;
+        flow.paras = [{ box: flow.box, lines: flow.lines || 1 }];
+        flow.embedded = !(flow.x0 <= 0.5 && flow.x1 >= page.width - 0.5);
+        delete flow.pushed;
+        delete flow.margin;
+      });
+      if (page.type === 'pdf' && page.originalHeightPt) page.height = page.originalHeightPt * PDF_CSS_SCALE;
+    });
+    return loaded;
   }
 
   function createPageShell(page, index) {
@@ -572,24 +590,19 @@
           if (!textModels.has(pdfDocument)) textModels.set(pdfDocument, new Map());
           textModels.get(pdfDocument).set(pageState.sourcePageNumber, buildTextModel(viewport, textContent, sourcePage));
         }
-        // Com parágrafos reformatados, a tela mostra uma composição; o desenho do PDF.js fica guardado como fonte.
-        let visible = canvas;
-        if (pageHasReflow(pageState)) {
-          sourceCanvases.set(paper, canvas);
-          visible = composeReflowCanvas(pageState, paper, canvas);
-        } else {
-          sourceCanvases.delete(paper);
-          paper._reflowOps = [];
-        }
-        presentPdfCanvas(paper, visible, oldCanvas, canvas.getAttribute('aria-label'));
+        // O desenho do PDF.js fica guardado como fonte; páginas com edições (ou
+        // afetadas por elas) mostram a composição feita pela paginação.
+        sourceCanvases.set(paper, canvas);
         paper.dataset.pixelRatio = String(outputScale);
-        if (firstRender) {
-          renderTextLayer(pageState, paper, viewport, textContent);
-          createThumbnailFromCanvas(pageState, canvas);
-        }
-        applyReflowOffsetsToTextLayer(paper);
+        if (firstRender) renderTextLayer(pageState, paper, viewport, textContent);
         paper.dataset.rendered = '1';
-        if (pageHasReflow(pageState) || continuationOf(pageState)) layoutContinuation(pageState, paper);
+        if (flowTouched.has(pageId) || pageHasReflow(pageState) || continuationOf(pageState)) {
+          if (oldCanvas && !oldCanvas.width) presentPdfCanvas(paper, canvas, oldCanvas, canvas.getAttribute('aria-label'));
+          scheduleFlowLayout();
+        } else {
+          presentPdfCanvas(paper, canvas, oldCanvas, canvas.getAttribute('aria-label'));
+          if (firstRender) createThumbnailFromCanvas(pageState, canvas);
+        }
       } finally {
         delete paper.dataset.rendering;
         renderPromises.delete(pageId);
@@ -658,53 +671,18 @@
       span.dataset.baseline = String(tx[5]);
 
       if (isTextItemConverted(pageState, itemIndex)) span.classList.add('converted');
-      span.addEventListener('dblclick', event => {
-        event.preventDefault();
-        event.stopPropagation();
-        if (state.mode !== 'edit' || span.classList.contains('converted')) return;
-        convertPdfParagraphToOverlay(pageState, span, paper, event).catch(error => {
-          console.error(error);
-          convertPdfTextToOverlay(pageState, span, paper);
-        });
-      });
     });
+    paper._spans = [...layer.children];
   }
 
-  function convertPdfTextToOverlay(page, span, paper) {
-    pushHistory();
-    const spanRect = span.getBoundingClientRect();
-    const paperRect = paper.getBoundingClientRect();
-    const zoom = state.zoom || 1;
-    const x = (spanRect.left - paperRect.left) / zoom;
-    const y = (spanRect.top - paperRect.top) / zoom;
-    const width = Math.max(36, spanRect.width / zoom);
-    const height = Math.max(14, spanRect.height / zoom * 1.2);
-    const fontSize = Math.max(7, Number(span.dataset.fontSize || 12));
 
-    const element = createTextElement(page, {
-      x, y, w: width, h: height,
-      html: escapeHtml(span.dataset.rawText || span.textContent || ''),
-      fontSize,
-      fontFamily: span.style.fontFamily || 'Arial, sans-serif',
-      background: '#ffffff',
-      lineHeight: 1.05
-    });
-    element.sourceTextItem = span.dataset.itemIndex;
-    page.elements.push(element);
-    span.classList.add('converted');
-    const overlay = $('.overlay-layer', paper);
-    overlay.append(renderElement(page, element));
-    selectElement(page.id, element.id);
-    scheduleSessionSave();
-    showToast('Texto convertido em camada editável.');
-  }
-
-  /* ── Reflow de parágrafos ────────────────────────────────────
-   * O duplo clique converte o parágrafo inteiro numa caixa de texto com a
-   * largura da coluna e altura automática. Quando a edição faz o parágrafo
-   * crescer, a imagem da página é cortada numa faixa livre logo abaixo dele e
-   * tudo o que vem depois desce junto (texto, tabelas, elementos inseridos).
-   * Coordenadas de element.reflow são as da página original, sem deslocamentos.
+  /* ── Edição do texto do PDF ──────────────────────────────────
+   * Um clique no texto transforma o bloco inteiro (os parágrafos seguidos da
+   * mesma coluna) numa caixa editável com a mesma aparência, e o texto original
+   * some da imagem. element.y e element.reflow ficam nas coordenadas da página
+   * original; a posição na tela vem da paginação (layoutFlow), que leva o que
+   * passa do fim da folha para a página seguinte e puxa linhas de volta quando
+   * sobra espaço, mantendo cabeçalho e rodapé de cada página no lugar.
    */
 
   function isTextItemConverted(page, index) {
@@ -720,7 +698,15 @@
     return textModels.get(pdfDocument)?.get(page.sourcePageNumber) || null;
   }
 
+  function pageBaseHeight(page) {
+    return page.originalHeightPt ? page.originalHeightPt * PDF_CSS_SCALE : page.height;
+  }
+
   const KNOWN_FONT_STACKS = [
+    [/^notoserifdisplay/, '"Noto Serif Display", "Noto Serif"', 'serif'],
+    [/^notoserif/, '"Noto Serif"', 'serif'],
+    [/^notosans/, '"Noto Sans"', 'sans-serif'],
+    [/^inter/, 'Inter', 'sans-serif'],
     [/^dejavusansmono/, '"DejaVu Sans Mono", "Courier New"', 'monospace'],
     [/^dejavusans/, '"DejaVu Sans"', 'sans-serif'],
     [/^dejavuserif/, '"DejaVu Serif"', 'serif'],
@@ -734,11 +720,23 @@
     [/^(segoeui|segoe)/, '"Segoe UI"', 'sans-serif']
   ];
 
+  function fontWeightFromName(name) {
+    if (/thin|hairline/i.test(name)) return 100;
+    if (/extra-?light|ultra-?light/i.test(name)) return 200;
+    if (/light/i.test(name)) return 300;
+    if (/medium/i.test(name)) return 500;
+    if (/semi-?bold|demi/i.test(name)) return 600;
+    if (/extra-?bold|ultra-?bold/i.test(name)) return 800;
+    if (/black|heavy/i.test(name)) return 900;
+    if (/bold/i.test(name)) return 700;
+    return 400;
+  }
+
   function describePdfFont(sourcePage, fontName, style) {
     let name = '';
     try { name = sourcePage?.commonObjs.get(fontName)?.name || ''; } catch (error) { name = ''; }
     const clean = name.replace(/^[A-Z]{6}\+/, '');
-    const bold = /bold|black|heavy|semibold|demi/i.test(clean);
+    const weight = fontWeightFromName(clean);
     const italic = /italic|oblique|kursiv/i.test(clean);
     const baseName = clean.split(/[-,]/)[0].replace(/(PS)?MT$/, '').replace(/[^A-Za-z0-9]/g, '');
     const lower = baseName.toLowerCase();
@@ -758,7 +756,7 @@
       stack = generic === 'serif' ? 'Georgia, "Times New Roman"' : generic === 'monospace' ? '"Courier New"' : 'Arial';
     }
     const css = `${stack}, ${generic}`;
-    return { css, bold, italic, key: `${css}|${bold}|${italic}` };
+    return { css, weight, bold: weight >= 600, italic, key: `${css}|${weight}|${italic}` };
   }
 
   // Agrupa os trechos do PDF.js em linhas (mesma linha de base) e as linhas em
@@ -791,8 +789,7 @@
       }
       return null;
     };
-    const byBaseline = (a, b) => a.baseline - b.baseline || a.x - b.x;
-    items.filter(item => !item.blank).sort(byBaseline).forEach(item => {
+    items.filter(item => !item.blank).sort((a, b) => a.baseline - b.baseline || a.x - b.x).forEach(item => {
       const row = findRow(item);
       if (row) {
         row.items.push(item);
@@ -840,7 +837,8 @@
         left: Math.min(...solid.map(item => item.x)),
         right: Math.max(...solid.map(item => item.right)),
         top: Math.min(...solid.map(item => item.top)),
-        bottom: Math.max(...solid.map(item => item.bottom))
+        bottom: Math.max(...solid.map(item => item.bottom)),
+        text: segment.items.map(item => item.str).join('')
       };
       segment.items.forEach(item => segOfItem.set(item.index, seg));
       result.push(seg);
@@ -852,11 +850,49 @@
     };
   }
 
+  // Texto com letras espaçadas ("P A R T E"): fica como imagem, não vira bloco editável.
+  function isLetterSpaced(seg) {
+    const tokens = seg.text.trim().split(/ +/);
+    return tokens.length >= 4 && tokens.filter(token => token.length === 1).length >= tokens.length * 0.6;
+  }
+
+  const measureContext = document.createElement('canvas').getContext('2d');
+  function textWidth(text, fs, font) {
+    measureContext.font = `${font.italic ? 'italic ' : ''}${font.weight || 400} ${fs}px ${font.css}`;
+    return measureContext.measureText(text).width;
+  }
+
+  // Escala entre a largura medida no navegador e a do PDF para um trecho.
+  function itemScale(item) {
+    const measured = textWidth(item.str, item.fs, item.font);
+    return measured > 0 ? (item.right - item.x) / measured : 1;
+  }
+
+  // Largura da primeira palavra de uma linha (as palavras podem vir partidas em vários trechos).
   function segmentFirstWordWidth(seg) {
-    const first = seg.items.find(item => !item.blank);
-    if (!first) return 0;
-    const word = first.str.trimStart().split(/\s+/)[0] || '';
-    return (first.right - first.x) * (word.length / Math.max(1, first.str.length));
+    let width = 0;
+    let prev = null;
+    for (const item of seg.items) {
+      if (item.blank) {
+        if (prev) break;
+        continue;
+      }
+      if (prev && item.x - prev.right > 0.15 * item.fs) break;
+      const text = prev ? item.str : item.str.trimStart();
+      const cut = text.search(/\s/);
+      if (cut >= 0) {
+        width += textWidth(text.slice(0, cut), item.fs, item.font) * itemScale(item);
+        break;
+      }
+      width += item.right - item.x;
+      prev = item;
+    }
+    return width;
+  }
+
+  function segmentSpaceWidth(seg) {
+    const item = seg.items.find(part => !part.blank);
+    return item ? textWidth(' ', item.fs, item.font) * itemScale(item) : seg.fs * 0.28;
   }
 
   function sameTextSize(a, b) {
@@ -887,13 +923,14 @@
   }
 
   // A linha de baixo continua o parágrafo se a sua primeira palavra não teria
-  // cabido no fim da linha de cima (senão, a linha de cima terminou de propósito).
+  // cabido no fim da linha de cima, ou se a linha de cima termina no meio da frase.
   function linesContinue(upper, lower, colRight) {
     const fs = upper.fs;
-    const upperText = upper.items.map(item => item.str).join('').trimEnd();
+    const upperText = upper.text.trimEnd();
     if (/[-‐]$/.test(upperText)) return true;
     const remaining = colRight - upper.right;
-    return segmentFirstWordWidth(lower) + 0.25 * fs > remaining - 0.15 * fs;
+    if (segmentFirstWordWidth(lower) + segmentSpaceWidth(upper) > remaining - 0.05 * fs) return true;
+    return /[,a-zà-ÿ]$/.test(upperText);
   }
 
   function neighborLine(model, cur, direction, bodyLeft, colRight) {
@@ -992,39 +1029,41 @@
     return model.lineRatio;
   }
 
-  function paragraphHtml(para, baseFont) {
-    const wrapRun = run => {
-      let html = escapeHtml(run.text);
-      if (!html) return '';
-      if (run.font.css !== baseFont.css) html = `<span style="font-family:${run.font.css.replace(/"/g, "'")}">${html}</span>`;
-      if (run.font.italic !== baseFont.italic) html = run.font.italic ? `<i>${html}</i>` : `<span style="font-style:normal">${html}</span>`;
-      if (run.font.bold !== baseFont.bold) html = run.font.bold ? `<b>${html}</b>` : `<span style="font-weight:400">${html}</span>`;
-      return html;
-    };
-    let html = '';
-    let previousText = '';
-    para.lines.forEach((line, lineIndex) => {
-      const runs = [];
-      let prev = null;
-      line.items.forEach(item => {
-        let text = item.str;
-        if (prev && !prev.blank && !item.blank && item.x - prev.right > 0.15 * item.fs && !/\s$/.test(prev.str) && !/^\s/.test(text)) text = ` ${text}`;
-        const font = item.blank && runs.length ? runs[runs.length - 1].font : item.font;
-        const last = runs[runs.length - 1];
-        if (last && last.font.key === font.key) last.text += text;
-        else runs.push({ font, text });
-        prev = item;
-      });
-      if (runs.length) {
-        runs[0].text = runs[0].text.trimStart();
-        runs[runs.length - 1].text = runs[runs.length - 1].text.trimEnd();
-      }
-      const lineText = runs.map(run => run.text).join('');
-      if (lineIndex > 0 && !/[-‐]$/.test(previousText)) html += ' ';
-      html += runs.map(wrapRun).join('');
-      previousText = lineText;
+  // Vão em branco entre linhas do mesmo parágrafo e entre parágrafos.
+  function pageGaps(model) {
+    if (model.gaps) return model.gaps;
+    const line = [];
+    const para = [];
+    const sorted = [...model.segments].sort((a, b) => a.baseline - b.baseline);
+    sorted.forEach((seg, i) => {
+      const next = sorted.slice(i + 1).find(other => Math.abs(other.left - seg.left) <= 0.6 * seg.fs && sameTextSize(other.fs, seg.fs) && other.baseline > seg.baseline + 0.5 * seg.fs);
+      if (!next) return;
+      const dy = next.baseline - seg.baseline;
+      const gap = next.top - seg.bottom;
+      if (gap < 0 || dy > 3 * seg.fs) return;
+      (dy <= 1.6 * seg.fs ? line : para).push(gap);
     });
-    return html;
+    const median = list => list.sort((a, b) => a - b)[Math.floor(list.length / 2)];
+    const lineGap = line.length ? median(line) : 4;
+    const paraGap = para.length ? median(para) : lineGap * 2;
+    model.gaps = { line: clamp(lineGap, 1, 40), para: clamp(paraGap, lineGap, 80) };
+    return model.gaps;
+  }
+
+  // Linha de título: fonte maior que o corpo do texto, ou toda em negrito e curta.
+  function isHeadingLine(seg, model) {
+    if (!model.bodyFs) {
+      const sizes = new Map();
+      model.segments.forEach(item => {
+        const key = Math.round(item.fs * 10) / 10;
+        sizes.set(key, (sizes.get(key) || 0) + item.items.reduce((sum, part) => sum + part.str.length, 0));
+      });
+      model.bodyFs = [...sizes.entries()].sort((x, y) => y[1] - x[1])[0]?.[0] || seg.fs;
+    }
+    const solid = seg.items.filter(item => !item.blank);
+    const allBold = solid.length > 0 && solid.every(item => item.font.bold);
+    const text = seg.text.trim();
+    return seg.fs >= model.bodyFs * 1.08 || isLetterSpaced(seg) || (allBold && text.length <= 80 && !/[.;:,]$/.test(text));
   }
 
   function dominantFont(para) {
@@ -1035,7 +1074,55 @@
       entry.chars += item.str.length;
       weights.set(item.font.key, entry);
     }));
-    return [...weights.values()].sort((a, b) => b.chars - a.chars)[0]?.font || { css: 'Arial, sans-serif', bold: false, italic: false, key: 'default' };
+    return [...weights.values()].sort((a, b) => b.chars - a.chars)[0]?.font || { css: 'Arial, sans-serif', weight: 400, bold: false, italic: false, key: 'default' };
+  }
+
+  // HTML e texto de um parágrafo, com a posição de cada trecho do PDF no texto
+  // (para levar uma seleção feita na página para dentro da caixa editável).
+  function paragraphContent(para, baseFont) {
+    const runs = [];
+    let text = '';
+    const offsets = new Map();
+    const emit = (value, font) => {
+      if (!value) return;
+      text += value;
+      const last = runs[runs.length - 1];
+      if (last && last.font.key === font.key) last.text += value;
+      else runs.push({ font, text: value });
+    };
+    para.lines.forEach((line, lineIndex) => {
+      const items = line.items;
+      const first = items.findIndex(item => !item.blank);
+      let last = -1;
+      items.forEach((item, i) => { if (!item.blank) last = i; });
+      if (first < 0) return;
+      let font = items[first].font;
+      if (lineIndex > 0 && text && !/[-‐]$/.test(text)) emit(' ', runs[runs.length - 1]?.font || font);
+      let prev = null;
+      for (let i = first; i <= last; i++) {
+        const item = items[i];
+        let value = item.str;
+        let trim = 0;
+        if (i === first) {
+          trim = value.length - value.trimStart().length;
+          value = value.trimStart();
+        }
+        if (i === last) value = value.trimEnd();
+        if (prev && !prev.blank && !item.blank && item.x - prev.right > 0.15 * item.fs && !/\s$/.test(prev.str) && !/^\s/.test(value)) emit(' ', font);
+        if (!item.blank) font = item.font;
+        offsets.set(item.index, { start: text.length, trim, length: value.length });
+        emit(value, font);
+        prev = item;
+      }
+    });
+    const wrap = run => {
+      let html = escapeHtml(run.text);
+      if (run.font.css !== baseFont.css) html = `<span style="font-family:${run.font.css.replace(/"/g, "'")}">${html}</span>`;
+      if (run.font.italic !== baseFont.italic) html = run.font.italic ? `<i>${html}</i>` : `<span style="font-style:normal">${html}</span>`;
+      if (run.font.weight !== baseFont.weight) html = `<span style="font-weight:${run.font.weight}">${html}</span>`;
+      return html;
+    };
+    return { html: runs.map(wrap).join(''), text, offsets };
   }
 
   function toHex(r, g, b) {
@@ -1076,6 +1163,134 @@
     }
   }
 
+  // Mapa de "tinta" da página original (o fundo é a cor mais frequente), em px CSS.
+  function pageScan(page, source) {
+    if (source._scan) return source._scan;
+    const ratio = source.width / page.width;
+    const W = Math.ceil(page.width);
+    const H = Math.ceil(pageBaseHeight(page));
+    const BW = 4;
+    const cols = Math.ceil(W / BW);
+    const ink = new Uint8Array(cols * H);
+    let bg = [255, 255, 255];
+    try {
+      const data = source.getContext('2d').getImageData(0, 0, source.width, source.height).data;
+      const bins = new Map();
+      for (let y = 0; y < source.height; y += 9) {
+        for (let x = 0; x < source.width; x += 9) {
+          const i = (y * source.width + x) * 4;
+          const key = (data[i] >> 3) << 10 | (data[i + 1] >> 3) << 5 | (data[i + 2] >> 3);
+          const bin = bins.get(key) || [0, 0, 0, 0];
+          bin[0]++; bin[1] += data[i]; bin[2] += data[i + 1]; bin[3] += data[i + 2];
+          bins.set(key, bin);
+        }
+      }
+      const top = [...bins.values()].sort((a, b) => b[0] - a[0])[0];
+      if (top) bg = [top[1] / top[0], top[2] / top[0], top[3] / top[0]];
+      for (let sy = 0; sy < source.height; sy++) {
+        const y = Math.min(H - 1, Math.floor(sy / ratio));
+        const row = sy * source.width;
+        for (let sx = 0; sx < source.width; sx++) {
+          const i = (row + sx) * 4;
+          if (Math.abs(data[i] - bg[0]) + Math.abs(data[i + 1] - bg[1]) + Math.abs(data[i + 2] - bg[2]) > 48) {
+            ink[y * cols + Math.min(cols - 1, Math.floor(sx / ratio / BW))] = 1;
+          }
+        }
+      }
+    } catch (error) {
+      ink.fill(0);
+    }
+    const rowInk = (y, x0 = 0, x1 = W) => {
+      y = Math.round(y);
+      if (y < 0 || y >= H) return false;
+      const c0 = clamp(Math.floor(x0 / BW), 0, cols - 1);
+      const c1 = clamp(Math.floor((x1 - 0.01) / BW), 0, cols - 1);
+      for (let c = c0; c <= c1; c++) if (ink[y * cols + c]) return true;
+      return false;
+    };
+    source._scan = { ratio, W, H, BW, cols, ink, bg, bgHex: toHex(...bg), rowInk };
+    return source._scan;
+  }
+
+  // Cabeçalho e rodapé (texto dentro das margens) ficam fixos na página; o
+  // limite é até onde o corpo pode ir antes de passar para a página seguinte.
+  function pageGeometry(page, source) {
+    if (source._geo) return source._geo;
+    const scan = pageScan(page, source);
+    const model = getTextModel(page);
+    const base = pageBaseHeight(page);
+    const margin = clamp(model?.minLeft ?? 72, 30, 110);
+    const segments = model?.segments || [];
+    const footer = segments.filter(seg => seg.top >= base - margin);
+    const header = segments.filter(seg => seg.bottom <= margin * 0.9);
+    const body = segments.filter(seg => !footer.includes(seg) && !header.includes(seg));
+    const footerTop = footer.length ? Math.min(...footer.map(seg => seg.top)) - 3 : base;
+    const headerBottom = header.length ? Math.max(...header.map(seg => seg.bottom)) + 3 : 0;
+    let contentTop = body.length ? Math.min(...body.map(seg => seg.top)) : margin;
+    for (let y = Math.ceil(headerBottom) + 1; y < contentTop; y++) {
+      if (scan.rowInk(y)) { contentTop = y; break; }
+    }
+    let lastContent = contentTop;
+    for (let y = Math.floor(footerTop) - 1; y > headerBottom; y--) {
+      if (scan.rowInk(y)) { lastContent = y + 1; break; }
+    }
+    const limit = Math.min(Math.max(base - margin, lastContent), footerTop - 6);
+    const gaps = model ? pageGaps(model) : { line: 4, para: 10 };
+    source._geo = {
+      base, margin, headerBottom, footerTop, contentTop, lastContent, limit, gaps,
+      fixed: new Set([...footer, ...header]), footer, body
+    };
+    return source._geo;
+  }
+
+  // Bloco editável: parágrafos seguidos da mesma coluna, sem nada entre eles.
+  // Um parágrafo com outro conteúdo ao lado (célula de tabela, coluna) fica sozinho.
+  function detectBlock(model, startSeg, scan, geo) {
+    const first = detectParagraph(model, startSeg);
+    const standalone = para => {
+      // Tolerância de uma fração da letra: serifas e o serrilhado passam um pouco da coluna.
+      for (let y = Math.floor(para.top); y <= Math.ceil(para.bottom); y++) {
+        if (scan.rowInk(y, 0, para.left - 0.6 * para.fs) || scan.rowInk(y, para.colRight + 0.9 * para.fs, scan.W)) return false;
+      }
+      return true;
+    };
+    if (!standalone(first)) return { paras: [first], embedded: true };
+    const paras = [first];
+    const used = new Set(first.lines);
+    const fits = para => !para.lines.some(line => used.has(line) || geo.fixed.has(line) || isLetterSpaced(line))
+      && Math.abs(para.left - first.left) <= 6 * first.fs
+      && Math.min(para.colRight, first.colRight) - Math.max(para.left, first.left) >= 0.5 * Math.min(para.colRight - para.left, first.colRight - first.left)
+      && standalone(para);
+    const blankBetween = (upper, lower) => {
+      const x0 = Math.min(upper.left, lower.left) - 2;
+      const x1 = Math.max(upper.colRight, lower.colRight) + 2;
+      for (let y = Math.ceil(upper.bottom) + 1; y < Math.floor(lower.top); y++) if (scan.rowInk(y, x0, x1)) return false;
+      return true;
+    };
+    for (const direction of [1, -1]) {
+      let edge = direction > 0 ? paras[paras.length - 1] : paras[0];
+      while (paras.length < 80) {
+        let best = null;
+        model.segments.forEach(seg => {
+          if (used.has(seg)) return;
+          const gap = direction > 0 ? seg.top - edge.bottom : edge.top - seg.bottom;
+          if (gap < -1 || gap > 3.5 * edge.fs) return;
+          if (seg.right <= edge.left || seg.left >= edge.colRight) return;
+          if (!best || gap < (direction > 0 ? best.top - edge.bottom : edge.top - best.bottom)) best = seg;
+        });
+        if (!best) break;
+        const para = detectParagraph(model, best);
+        const [upper, lower] = direction > 0 ? [edge, para] : [para, edge];
+        if (!fits(para) || !blankBetween(upper, lower)) break;
+        para.lines.forEach(line => used.add(line));
+        if (direction > 0) paras.push(para);
+        else paras.unshift(para);
+        edge = para;
+      }
+    }
+    return { paras, embedded: false };
+  }
+
   function mergeTextBlocks(segments) {
     const blocks = [];
     [...segments].sort((a, b) => a.top - b.top).forEach(seg => {
@@ -1092,9 +1307,9 @@
     return blocks;
   }
 
-  // Escolhe onde cortar a página para empurrar o conteúdo abaixo do parágrafo.
-  // Corte de largura total: numa faixa sem texto e sem bordas horizontais, sem
-  // partir parágrafos de outras colunas. Se não houver, só a coluna desce.
+  // Parágrafo com conteúdo ao lado (célula, coluna): escolhe onde cortar a página
+  // para empurrar o que está abaixo dele quando ele cresce. Corte de largura total
+  // numa faixa sem texto e sem bordas horizontais; senão, só a coluna desce.
   function computeReflowCut(model, para, source, ratio, page) {
     const own = new Set(para.lines);
     const fs = para.fs;
@@ -1109,7 +1324,6 @@
     const foreignBlocks = mergeTextBlocks(others.filter(seg => !inColumn(seg)));
     const yStart = Math.min(para.bottom, nextOwnTop);
     const yEnd = Math.max(yStart, Math.min(nextOwnTop, baseHeight - 1));
-
     let band = null;
     let bandTop = 0;
     try {
@@ -1119,23 +1333,8 @@
     } catch (error) {
       band = null;
     }
-    const homogeneous = (y, x0, x1) => {
-      if (!band) return true;
-      const row = Math.round(y * ratio) - bandTop;
-      if (row < 1 || row + 1 >= band.height) return true;
-      const start = clamp(Math.floor(x0 * ratio), 0, band.width);
-      const end = clamp(Math.ceil(x1 * ratio), start, band.width);
-      let differing = 0;
-      for (let x = start; x < end; x++) {
-        const a = ((row - 1) * band.width + x) * 4;
-        const b = ((row + 1) * band.width + x) * 4;
-        const diff = Math.abs(band.data[a] - band.data[b]) + Math.abs(band.data[a + 1] - band.data[b + 1]) + Math.abs(band.data[a + 2] - band.data[b + 2]);
-        if (diff > 60) differing++;
-      }
-      return differing <= Math.max(2, (end - start) * 0.003);
-    };
+    const homogeneous = (y, x0, x1) => rowsMatch(band, Math.round(y * ratio) - bandTop, x0 * ratio, x1 * ratio);
     const outside = (y, boxes) => !boxes.some(box => y > box.top - 0.5 && y < box.bottom + 0.5);
-
     for (let y = yStart + 0.5; y <= yEnd; y += 0.5) {
       if (outside(y, others) && outside(y, foreignBlocks) && homogeneous(y, 0, page.width)) {
         return { cut: y, x0: 0, x1: page.width, free: Math.max(0, y - para.bottom - 1) };
@@ -1149,133 +1348,675 @@
     return { cut: yEnd, x0, x1, free: 0 };
   }
 
-  function pageBaseHeight(page) {
-    return page.originalHeightPt ? page.originalHeightPt * PDF_CSS_SCALE : page.height;
+  // As linhas de pixels logo acima e logo abaixo de `row` são praticamente iguais?
+  function rowsMatch(band, row, x0, x1) {
+    if (!band) return true;
+    if (row < 1 || row + 1 >= band.height) return true;
+    const start = clamp(Math.floor(x0), 0, band.width);
+    const end = clamp(Math.ceil(x1), start, band.width);
+    let differing = 0;
+    for (let x = start; x < end; x++) {
+      const a = ((row - 1) * band.width + x) * 4;
+      const b = ((row + 1) * band.width + x) * 4;
+      const diff = Math.abs(band.data[a] - band.data[b]) + Math.abs(band.data[a + 1] - band.data[b + 1]) + Math.abs(band.data[a + 2] - band.data[b + 2]);
+      if (diff > 60) differing++;
+    }
+    return differing <= Math.max(2, (end - start) * 0.003);
   }
 
-  // Empurrões ativos da página, em ordem de corte. Parágrafos que cortam na mesma
-  // altura (células da mesma linha de uma tabela) empurram pelo maior deles.
+  // Deslocamentos dentro de uma página causados pelos blocos editados, em ordem de
+  // corte. Bloco que cresce empurra o que vem abaixo; bloco que encolhe puxa.
   function buildReflowOps(page) {
     const ops = [];
     (page.elements || [])
-      .filter(element => element.reflow && element.reflow.pushed > 0.25)
+      .filter(element => element.reflow)
       .sort((a, b) => a.reflow.cut - b.reflow.cut)
       .forEach(element => {
         const flow = element.reflow;
-        const same = ops.find(op => Math.abs(op.cut - flow.cut) < 1 && op.x0 < flow.x1 && flow.x0 < op.x1);
-        if (same) {
-          same.push = Math.max(same.push, flow.pushed);
-          same.x0 = Math.min(same.x0, flow.x0);
-          same.x1 = Math.max(same.x1, flow.x1);
+        const height = element.h || flow.baseH;
+        if (flow.embedded) {
+          const push = Math.max(0, height - flow.baseH - (flow.free || 0));
+          if (push < 0.25) return;
+          const same = ops.find(op => op.push > 0 && Math.abs(op.cut - flow.cut) < 1 && op.x0 < flow.x1 && flow.x0 < op.x1);
+          if (same) {
+            same.push = Math.max(same.push, push);
+            same.x0 = Math.min(same.x0, flow.x0);
+            same.x1 = Math.max(same.x1, flow.x1);
+          } else {
+            ops.push({ cut: flow.cut, x0: flow.x0, x1: flow.x1, push });
+          }
         } else {
-          ops.push({ cut: flow.cut, x0: flow.x0, x1: flow.x1, push: flow.pushed });
+          const push = height - flow.baseH;
+          if (Math.abs(push) >= 0.25) ops.push({ cut: flow.cut, x0: 0, x1: page.width, push });
         }
       });
     return ops;
   }
 
-  // Quanto um ponto da página original (x, y) foi deslocado para baixo.
+  // Quanto um ponto da página original (x, y) se deslocou dentro da própria página.
   function reflowOffsetAt(ops, x, y) {
     return ops.reduce((sum, op) => (op.cut <= y && x >= op.x0 && x <= op.x1 ? sum + op.push : sum), 0);
   }
 
-  // Última linha com tinta acima de y (em px CSS da página original).
-  function lastContentRowAbove(source, ratio, limitY) {
-    source._lastRows ||= new Map();
-    const key = Math.round(limitY);
-    if (source._lastRows.has(key)) return source._lastRows.get(key);
-    let last = 0;
-    try {
-      const width = source.width;
-      const rows = clamp(Math.floor(limitY * ratio), 1, source.height);
-      const data = source.getContext('2d').getImageData(0, 0, width, rows).data;
-      outer: for (let y = rows - 1; y >= 0; y--) {
-        for (let x = 0; x < width; x++) {
-          const i = (y * width + x) * 4;
-          if (data[i] < 235 || data[i + 1] < 235 || data[i + 2] < 235) { last = y + 1; break outer; }
-        }
-      }
-    } catch (error) {
-      last = limitY * ratio;
-    }
-    source._lastRows.set(key, last / ratio);
-    return last / ratio;
-  }
-
-  // Cabeçalho e rodapé (texto dentro das margens) ficam fixos na página; o
-  // limite é até onde o conteúdo pode ir antes de passar para a continuação.
-  function pageGeometry(page, source, ratio) {
-    const model = getTextModel(page);
-    const base = pageBaseHeight(page);
-    const margin = clamp(model?.minLeft ?? 72, 30, 110);
-    const segments = model?.segments || [];
-    const footer = segments.filter(seg => seg.top >= base - margin);
-    const header = segments.filter(seg => seg.bottom <= margin * 0.9);
-    const body = segments.filter(seg => !footer.includes(seg) && !header.includes(seg));
-    const footerTop = footer.length ? Math.min(...footer.map(seg => seg.top)) - 3 : base;
-    const contentTop = body.length ? Math.min(...body.map(seg => seg.top)) : margin;
-    const lastContent = lastContentRowAbove(source, ratio, footerTop);
-    const limit = Math.min(Math.max(base - margin, lastContent), footerTop - 6);
-    return { base, margin, footerTop, contentTop, lastContent, limit, fixed: new Set([...footer, ...header]) };
-  }
-
   function flowBodyHeight(element) {
-    const body = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"] .element-body`);
+    const body = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"] > .element-body`);
     return body?.offsetHeight || element.h;
   }
 
-  // Onde cortar a página para mandar o excesso à continuação: sem partir caixas,
-  // entre duas linhas do parágrafo editado e fora das linhas de texto do PDF.
-  function computeContinuationSplit(page, ops, geo) {
+  // Início de cada linha do texto editado, relativo ao topo do corpo da caixa.
+  function flowLineTops(element, cache) {
+    if (cache?.has(element.id)) return cache.get(element.id);
+    const body = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"] > .element-body`);
+    const tops = [0];
+    if (body) {
+      const zoom = state.zoom || 1;
+      const origin = body.getBoundingClientRect().top;
+      const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+      const range = document.createRange();
+      let node;
+      while ((node = walker.nextNode())) {
+        range.selectNodeContents(node);
+        [...range.getClientRects()].forEach(rect => {
+          const top = (rect.top - origin) / zoom;
+          if (!tops.some(value => Math.abs(value - top) < 2)) tops.push(top);
+        });
+      }
+      [...body.children].forEach(child => {
+        const top = (child.getBoundingClientRect().top - origin) / zoom;
+        if (!tops.some(value => Math.abs(value - top) < 2)) tops.push(top);
+      });
+    }
+    tops.sort((a, b) => a - b);
+    cache?.set(element.id, tops);
+    return tops;
+  }
+
+  /* ── Paginação ─────────────────────────────────────────────── */
+
+  const flowTouched = new Set(); // páginas mostradas pela paginação na última passada
+  const softBoundaryCache = new Map();
+  let flowRunning = null;
+  let flowAgain = false;
+
+  function scheduleFlowLayout() {
+    if (!pdfDocument) return Promise.resolve();
+    if (flowRunning) {
+      flowAgain = true;
+      return flowRunning;
+    }
+    flowRunning = (async () => {
+      do {
+        flowAgain = false;
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        await layoutFlow();
+      } while (flowAgain);
+    })().catch(error => console.error(error)).finally(() => { flowRunning = null; });
+    return flowRunning;
+  }
+
+  async function runFlowLayoutNow() {
+    if (flowRunning) await flowRunning;
+    await layoutFlow();
+  }
+
+  async function ownLayoutFor(page) {
+    await ensurePdfPageRendered(page.id);
+    const paper = $(`#paper-${CSS.escape(page.id)}`);
+    return paper && sourceCanvases.get(paper) ? ownLayout(page, paper) : null;
+  }
+
+  // A página com as suas edições, antes da paginação: o corpo (sem cabeçalho e
+  // rodapé), com os blocos editados e o que eles empurraram ou puxaram.
+  function ownLayout(page, paper) {
+    const source = sourceCanvases.get(paper);
+    const scan = pageScan(page, source);
+    const geo = pageGeometry(page, source);
     const model = getTextModel(page);
-    const converted = new Set((page.elements || []).flatMap(element => element.reflow?.items || []));
+    const ratio = scan.ratio;
+    const W = source.width;
+    const flows = (page.elements || []).filter(element => element.reflow);
+    const ops = buildReflowOps(page);
+    const boxes = flows.flatMap(element => (element.reflow.paras || [element.reflow]).map(para => para.box));
+    const insideBox = (y, x0, x1) => boxes.some(box => y >= box.y - 1 && y <= box.y + box.h + 1 && x0 >= box.x - 2 && x1 <= box.x + box.w + 2);
+    let lastRaster = geo.contentTop;
+    for (let y = Math.floor(geo.footerTop) - 1; y > geo.headerBottom; y--) {
+      let found = false;
+      for (let c = 0; c < scan.cols && !found; c++) {
+        if (scan.ink[y * scan.cols + c] && !insideBox(y, c * scan.BW, (c + 1) * scan.BW)) found = true;
+      }
+      if (found) { lastRaster = y + 1; break; }
+    }
+    const shift = ops.length ? Math.max(...[page.width / 2, ...ops.map(op => (op.x0 + op.x1) / 2)].map(x => reflowOffsetAt(ops, x, lastRaster))) : 0;
+
+    const items = [];
+    (page.elements || []).forEach(element => {
+      const y = element.y + reflowOffsetAt(ops, element.x + 1, element.y);
+      if (element.reflow) items.push({ kind: 'view', element, page, hiddenTop: 0, y, h: flowBodyHeight(element) });
+      else items.push({ kind: 'el', element, page, y, h: element.h });
+    });
+    const fixedSpans = [];
+    (paper._spans || []).forEach(span => {
+      const top = Number(span.dataset.baseTop);
+      if (top < geo.headerBottom || top >= geo.footerTop) {
+        fixedSpans.push(span);
+        return;
+      }
+      const y = top + reflowOffsetAt(ops, Number(span.dataset.baseLeft), Number(span.dataset.baseline));
+      items.push({ kind: 'span', span, page, y, h: Number(span.dataset.fontSize) || 10 });
+    });
+    const converted = new Set(flows.flatMap(element => element.reflow.items));
     const lines = (model?.segments || [])
       .filter(seg => !geo.fixed.has(seg) && !seg.items.some(item => converted.has(item.index)))
       .map(seg => {
         const offset = reflowOffsetAt(ops, seg.left, seg.baseline);
-        return { seg, top: seg.top + offset, bottom: seg.bottom + offset };
+        return { top: seg.top + offset, bottom: seg.bottom + offset, seg };
       });
-    let split = geo.limit;
-    for (let i = 0; i < 8; i++) {
-      const before = split;
-      (page.elements || []).forEach(element => {
-        const height = element.reflow ? flowBodyHeight(element) : element.h;
-        if (element.y >= split || element.y + height <= split + 0.5) return;
-        if (element.reflow) {
-          const linePx = element.style.fontSize * element.style.lineHeight;
-          split = element.y + Math.floor((split - element.y) / linePx + 1e-6) * linePx;
-        } else if (element.y > geo.contentTop) {
-          split = element.y;
-        }
-      });
-      lines.forEach(line => {
-        if (line.top < split && line.bottom > split) split = line.top - 0.5;
-      });
-      if (Math.abs(split - before) < 0.01) break;
-    }
-    // Um título não fica sozinho no fim da página: vai junto com o conteúdo para a continuação.
-    const above = lines.filter(line => line.bottom <= split).sort((a, b) => b.bottom - a.bottom);
-    const last = above[0];
-    if (last && lines.some(line => line.top >= split) && isHeadingLine(last.seg, model) && (!above[1] || last.top - above[1].bottom > 0.6 * last.seg.fs)) {
-      split = last.top - 0.5;
-    }
-    return Math.max(split, geo.contentTop + 1);
+    const bottom = Math.max(geo.contentTop, lastRaster + shift, ...items.filter(item => item.kind !== 'span').map(item => item.y + item.h));
+
+    const height = Math.max(geo.base, bottom + 8);
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = Math.ceil(height * ratio);
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = scan.bgHex;
+    ctx.fillRect(0, 0, W, canvas.height);
+    ctx.drawImage(source, 0, 0);
+    // O texto original dos blocos editados sai da imagem (a caixa editável o substitui).
+    flows.forEach(element => (element.reflow.paras || [element.reflow]).forEach(para => {
+      ctx.fillStyle = element.reflow.bg || scan.bgHex;
+      ctx.fillRect(Math.floor((para.box.x - 1) * ratio), Math.floor(para.box.y * ratio), Math.ceil((para.box.w + 2) * ratio), Math.ceil(para.box.h * ratio));
+    }));
+    // Cabeçalho e rodapé não andam: cada página desenha os seus no lugar original.
+    ctx.fillStyle = scan.bgHex;
+    ctx.fillRect(0, 0, W, Math.ceil(geo.headerBottom * ratio));
+    ctx.fillRect(0, Math.floor(geo.footerTop * ratio), W, Math.ceil((geo.base - geo.footerTop) * ratio) + 2);
+    applyOpsToCanvas(canvas, ops, ratio, scan.bgHex);
+    return { page, paper, source, scan, geo, model, ratio, ops, canvas, top: geo.contentTop, bottom, origBottom: geo.lastContent, items, lines, fixedSpans };
   }
 
-  // Linha de título: fonte maior que o corpo do texto, ou toda em negrito e curta.
-  function isHeadingLine(seg, model) {
-    if (!model.bodyFs) {
-      const sizes = new Map();
-      model.segments.forEach(item => {
-        const key = Math.round(item.fs * 10) / 10;
-        sizes.set(key, (sizes.get(key) || 0) + item.items.reduce((sum, part) => sum + part.str.length, 0));
-      });
-      model.bodyFs = [...sizes.entries()].sort((x, y) => y[1] - x[1])[0]?.[0] || seg.fs;
+  function applyOpsToCanvas(canvas, ops, ratio, bgHex) {
+    const ctx = canvas.getContext('2d');
+    const strip = document.createElement('canvas');
+    const total = canvas.height;
+    ops.forEach((op, index) => {
+      const before = reflowOffsetAt(ops.slice(0, index), (op.x0 + op.x1) / 2, op.cut);
+      const sy = Math.round((op.cut + before) * ratio);
+      const sx = clamp(Math.floor(op.x0 * ratio), 0, canvas.width);
+      const sw = clamp(Math.ceil(op.x1 * ratio), sx, canvas.width) - sx;
+      const dy = Math.round(op.push * ratio);
+      if (sw <= 0 || !dy || sy >= total) return;
+      if (dy > 0) {
+        const h = total - sy - dy;
+        if (h > 0) {
+          strip.width = sw;
+          strip.height = h;
+          strip.getContext('2d').drawImage(canvas, sx, sy, sw, h, 0, 0, sw, h);
+          ctx.drawImage(strip, sx, sy + dy);
+        }
+        // O vão aberto repete a linha de pixels do corte: bordas verticais e fundos de célula continuam.
+        strip.width = sw;
+        strip.height = 1;
+        strip.getContext('2d').drawImage(canvas, sx, sy, sw, 1, 0, 0, sw, 1);
+        ctx.drawImage(strip, 0, 0, sw, 1, sx, sy, sw, dy);
+      } else {
+        const h = total - sy;
+        strip.width = sw;
+        strip.height = h;
+        strip.getContext('2d').drawImage(canvas, sx, sy, sw, h, 0, 0, sw, h);
+        ctx.drawImage(strip, sx, sy + dy);
+        ctx.fillStyle = bgHex;
+        ctx.fillRect(sx, total + dy, sw, -dy);
+      }
+    });
+  }
+
+  // A página seguinte continua o texto (e pode receber ou ceder linhas), a não
+  // ser que abra uma seção nova: um título grande no começo do corpo.
+  async function isSoftBoundary(page, next) {
+    const key = `${page.sourcePageNumber}|${next.sourcePageNumber}`;
+    if (softBoundaryCache.has(key)) return softBoundaryCache.get(key);
+    await ensurePdfPageRendered(next.id);
+    const paper = $(`#paper-${CSS.escape(next.id)}`);
+    const source = paper && sourceCanvases.get(paper);
+    const model = getTextModel(next);
+    let soft = false;
+    if (source && model) {
+      const geo = pageGeometry(next, source);
+      isHeadingLine(geo.body[0] || { items: [], text: '', fs: 0 }, model);
+      const opening = geo.body.filter(seg => seg.top < geo.contentTop + 160);
+      soft = geo.body.length > 0 && !opening.some(seg => seg.fs >= model.bodyFs * 1.5);
     }
-    const solid = seg.items.filter(item => !item.blank);
-    const allBold = solid.length > 0 && solid.every(item => item.font.bold);
-    const text = solid.map(item => item.str).join('').trim();
-    return seg.fs >= model.bodyFs * 1.08 || (allBold && text.length <= 80 && !/[.;:,]$/.test(text));
+    softBoundaryCache.set(key, soft);
+    return soft;
+  }
+
+  function nextPdfNeighbor(index) {
+    const page = state.pages[index];
+    let i = index + 1;
+    while (state.pages[i]?.type === 'continuation' && state.pages[i].parentId === page.id) i++;
+    return state.pages[i]?.type === 'pdf' ? state.pages[i] : null;
+  }
+
+  function gapAfterText(text, geo) {
+    return /[.!?:"”»)]\s*$/.test(text || '') ? geo.gaps.para : geo.gaps.line;
+  }
+
+  // Monta o corpo da página: o que veio da anterior, o próprio conteúdo (sem o
+  // que foi cedido) e o que foi puxado da seguinte, numa tela alta ("stream").
+  function composeStream(own, plan, bottom) {
+    const ratio = own.ratio;
+    const W = own.canvas.width;
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = Math.ceil(Math.max(own.geo.base, bottom + 8) * ratio);
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = own.scan.bgHex;
+    ctx.fillRect(0, 0, W, canvas.height);
+    const stream = { own, ratio, canvas, items: [], lines: [], bottom: own.top, lastText: '' };
+    const place = (src, srcRatio, sy, h, dy) => {
+      if (h <= 0) return;
+      ctx.drawImage(src, 0, Math.round(sy * srcRatio), src.width, Math.max(1, Math.round(h * srcRatio)), 0, Math.round(dy * ratio), W, Math.max(1, Math.round(h * ratio)));
+    };
+    if (plan.incoming) {
+      const { slab, y } = plan.incoming;
+      place(slab.canvas, slab.ratio, slab.sy, slab.h, y);
+      slab.items.forEach(item => stream.items.push({ ...item, y: item.y + y }));
+      slab.lines.forEach(line => stream.lines.push({ ...line, top: line.top + y, bottom: line.bottom + y }));
+      stream.bottom = y + slab.h;
+      stream.lastText = slab.lastText;
+    }
+    const start = plan.ownStart;
+    const shift = plan.ownShift;
+    if (own.bottom > start) {
+      place(own.canvas, ratio, start, own.bottom - start, start + shift);
+      own.items.forEach(item => {
+        const piece = clipItem(item, start, Infinity);
+        if (piece) stream.items.push({ ...piece, y: piece.y + shift });
+      });
+      own.lines.forEach(line => {
+        if (line.top >= start - 0.5) stream.lines.push({ ...line, top: line.top + shift, bottom: line.bottom + shift });
+      });
+      stream.bottom = own.bottom + shift;
+      const lastLine = own.lines.filter(line => line.top >= start - 0.5).sort((a, b) => b.bottom - a.bottom)[0];
+      stream.lastText = lastLine ? lastLine.seg.text : stream.lastText;
+    }
+    if (plan.borrowed) {
+      const { own: next, cut, y } = plan.borrowed;
+      const delta = y - next.top;
+      place(next.canvas, next.ratio, next.top, cut - next.top, y);
+      next.items.forEach(item => {
+        const piece = clipItem(item, -Infinity, cut);
+        if (piece) stream.items.push({ ...piece, y: piece.y + delta });
+      });
+      next.lines.forEach(line => {
+        if (line.bottom <= cut + 0.5) stream.lines.push({ ...line, top: line.top + delta, bottom: line.bottom + delta });
+      });
+      stream.bottom = y + (cut - next.top);
+    }
+    return stream;
+  }
+
+  // Parte de um item entre a e b (vistas do texto editado podem ser partidas).
+  function clipItem(item, a, b) {
+    const top = item.y;
+    const bottom = item.y + item.h;
+    if (item.kind !== 'view') {
+      const anchor = item.kind === 'span' ? item.y + item.h * 0.5 : item.y;
+      return anchor >= a - 0.5 && anchor < b ? item : null;
+    }
+    const from = Math.max(top, a);
+    const to = Math.min(bottom, b);
+    if (to - from < 0.5) return null;
+    return { ...item, y: from, h: to - from, hiddenTop: item.hiddenTop + (from - top) };
+  }
+
+  // Onde terminar a página: sem partir linhas de texto, caixas ou imagens, e
+  // entre duas linhas do texto editado. Um título não fica sozinho no fim.
+  function streamSplit(stream, limit, top, lineCache) {
+    let band = null;
+    let bandTop = 0;
+    const ratio = stream.ratio;
+    try {
+      bandTop = clamp(Math.floor((top) * ratio), 0, stream.canvas.height - 1);
+      const bandBottom = clamp(Math.ceil((limit + 2) * ratio), bandTop + 1, stream.canvas.height);
+      band = stream.canvas.getContext('2d').getImageData(0, bandTop, stream.canvas.width, bandBottom - bandTop);
+    } catch (error) {
+      band = null;
+    }
+    let split = limit;
+    for (let i = 0; i < 12; i++) {
+      const before = split;
+      stream.items.forEach(item => {
+        if (item.kind === 'span' || item.y >= split || item.y + item.h <= split + 0.5) return;
+        if (item.kind === 'view') {
+          const tops = flowLineTops(item.element, lineCache);
+          let best = item.y;
+          tops.forEach(t => {
+            const position = item.y + (t - item.hiddenTop);
+            if (t > item.hiddenTop + 0.5 && position <= split && position > best) best = position;
+          });
+          split = best;
+        } else if (item.y > top + 1) {
+          split = item.y - 0.5;
+        }
+      });
+      stream.lines.forEach(line => {
+        if (line.top < split && line.bottom > split) split = line.top - 0.5;
+      });
+      // Imagens e bordas: sobe até uma linha de pixels sem nada sendo cortado (no máximo 160px).
+      const inView = stream.items.some(item => item.kind === 'view' && item.y < split && item.y + item.h > split);
+      if (!inView) {
+        let probe = split;
+        const floor = Math.max(top + 2, split - 160);
+        while (probe > floor && !rowsMatch(band, Math.round(probe * ratio) - bandTop, 0, stream.canvas.width)) probe -= 1;
+        if (probe > floor) split = probe;
+      }
+      if (Math.abs(split - before) < 0.01) break;
+    }
+    const above = stream.lines.filter(line => line.bottom <= split).sort((a, b) => b.bottom - a.bottom);
+    const last = above[0];
+    if (last && stream.lines.some(line => line.top >= split) && isHeadingLine(last.seg, stream.own.model || { segments: [] }) && (!above[1] || last.top - above[1].bottom > 0.6 * last.seg.fs)) {
+      split = last.top - 0.5;
+    }
+    if (split <= top + 2) split = limit;
+    return split;
+  }
+
+  // O que passa do corte vai para a página seguinte.
+  function takeCarry(stream, split) {
+    const items = [];
+    const kept = [];
+    stream.items.forEach(item => {
+      const head = clipItem(item, -Infinity, split);
+      const tail = clipItem(item, split, Infinity);
+      if (head) kept.push(head);
+      if (tail) items.push({ ...tail, y: tail.y - split });
+    });
+    stream.items = kept;
+    const lines = stream.lines.filter(line => line.top >= split - 0.5).map(line => ({ ...line, top: line.top - split, bottom: line.bottom - split }));
+    stream.lines = stream.lines.filter(line => line.top < split - 0.5);
+    const lastLine = lines.sort((a, b) => b.bottom - a.bottom)[0];
+    const carry = {
+      canvas: stream.canvas, ratio: stream.ratio, sy: split, h: Math.max(0, stream.bottom - split),
+      items, lines, lastText: lastLine ? lastLine.seg.text : stream.lastText
+    };
+    stream.bottom = split;
+    return carry.h > 0.5 ? carry : null;
+  }
+
+  // Quanto da página seguinte cabe no espaço que sobrou (cortando entre linhas).
+  function borrowPlan(next, room, lineCache) {
+    if (room < 4) return null;
+    const limit = next.top + room;
+    const probe = { own: next, ratio: next.ratio, canvas: next.canvas, items: next.items, lines: next.lines, bottom: next.bottom };
+    const cut = streamSplit(probe, Math.min(limit, next.bottom), next.top, lineCache);
+    if (cut <= next.top + 2 || cut > limit + 0.5) return null;
+    if (!next.lines.some(line => line.bottom <= cut + 0.5) && !next.items.some(item => item.kind === 'view' && item.y < cut)) return null;
+    const after = [
+      ...next.lines.filter(line => line.top >= cut - 0.5).map(line => line.top),
+      ...next.items.filter(item => item.kind !== 'span' && item.y >= cut - 0.5).map(item => item.y)
+    ];
+    const resume = after.length ? Math.min(...after) : cut;
+    return { cut, resume: Math.max(cut, Math.min(resume, cut + next.geo.gaps.para + 2)) };
+  }
+
+  async function layoutFlow() {
+    if (!pdfDocument) return;
+    const lineCache = new Map();
+    const displays = new Map();
+    const continuations = new Map();
+    let carry = null;
+    let lent = null;
+    for (let index = 0; index < state.pages.length; index++) {
+      const page = state.pages[index];
+      if (page.type !== 'pdf') {
+        if (page.type !== 'continuation') { carry = null; lent = null; }
+        continue;
+      }
+      const incoming = carry;
+      carry = null;
+      const lentHere = lent && lent.pageId === page.id ? lent : null;
+      lent = null;
+      if (!pageHasReflow(page) && !incoming && !lentHere) continue;
+      const own = await ownLayoutFor(page);
+      if (!own) continue;
+      const plan = { incoming: null, ownStart: lentHere ? lentHere.resume : own.top, ownShift: 0, borrowed: null };
+      let y = own.top;
+      if (incoming) {
+        plan.incoming = { slab: incoming, y };
+        y += incoming.h + gapAfterText(incoming.lastText, own.geo);
+      }
+      plan.ownShift = y - plan.ownStart;
+      let bottom = own.bottom > plan.ownStart ? own.bottom + plan.ownShift : y;
+      const next = nextPdfNeighbor(index);
+      let stream;
+      if (bottom > own.geo.limit + 0.5) {
+        stream = composeStream(own, plan, bottom);
+        const split = streamSplit(stream, own.geo.limit, own.top, lineCache);
+        const overflow = takeCarry(stream, split);
+        if (overflow) {
+          if (next && await isSoftBoundary(page, next)) carry = overflow;
+          else continuations.set(page.id, { own, carry: overflow });
+        }
+        displays.set(page.id, { own, stream, split });
+      } else {
+        const room = own.origBottom - bottom;
+        if (next && room > 4 && await isSoftBoundary(page, next)) {
+          const nextOwn = await ownLayoutFor(next);
+          const gap = gapAfterText([...own.lines].sort((a, b) => b.bottom - a.bottom)[0]?.seg.text, own.geo);
+          const take = nextOwn && borrowPlan(nextOwn, room - gap, lineCache);
+          if (take) {
+            plan.borrowed = { own: nextOwn, cut: take.cut, y: bottom + gap };
+            bottom += gap + (take.cut - nextOwn.top);
+            lent = { pageId: next.id, resume: take.resume };
+          }
+        }
+        stream = composeStream(own, plan, bottom);
+        displays.set(page.id, { own, stream, split: null });
+      }
+    }
+    applyFlowDisplays(displays, continuations);
+  }
+
+  function applyFlowDisplays(displays, continuations) {
+    const previously = new Set(flowTouched);
+    flowTouched.clear();
+    const views = new Map();
+    displays.forEach((display, pageId) => {
+      const page = getPage(pageId);
+      const paper = $(`#paper-${CSS.escape(pageId)}`);
+      if (!page || !paper) return;
+      flowTouched.add(pageId);
+      showStreamOnPage(page, paper, display.own, display.stream, display.split, views);
+    });
+    // Continuações: só existem quando o excesso vem antes de uma seção nova (ou no fim).
+    state.pages.filter(page => page.type === 'continuation').forEach(cont => {
+      if (!continuations.has(cont.parentId) && !cont.elements?.length) removeContinuationPage(cont);
+    });
+    continuations.forEach(({ own, carry }, parentId) => {
+      const parent = getPage(parentId);
+      const cont = continuationOf(parent) || addContinuationPage(parent);
+      const cPaper = $(`#paper-${CSS.escape(cont.id)}`);
+      if (!cPaper) return;
+      const plan = { incoming: { slab: carry, y: own.top }, ownStart: Infinity, ownShift: 0, borrowed: null };
+      const bottom = own.top + carry.h;
+      const stream = composeStream(own, plan, bottom);
+      const height = Math.max(own.geo.base, bottom + (own.geo.base - own.geo.limit));
+      setPdfPageHeight(cont, cPaper, height);
+      flowTouched.add(cont.id);
+      showStreamOnPage(cont, cPaper, own, stream, null, views, true);
+    });
+    // Páginas que deixaram de ser afetadas voltam ao original.
+    previously.forEach(pageId => {
+      if (flowTouched.has(pageId)) return;
+      const page = getPage(pageId);
+      const paper = $(`#paper-${CSS.escape(pageId)}`);
+      if (page?.type === 'pdf' && paper) restoreOriginalPage(page, paper, views);
+    });
+    // Vistas de texto que não existem mais.
+    $$('.tail-view').forEach(tail => {
+      if (!views.get(tail.dataset.tailOf)?.some(view => view.node === tail)) tail.remove();
+    });
+    flowViews.clear();
+    views.forEach((list, id) => flowViews.set(id, list.sort((a, b) => a.hiddenTop - b.hiddenTop)));
+    refreshPageLabels();
+  }
+
+  const flowViews = new Map(); // id do bloco → vistas na tela, em ordem do texto
+
+  function showStreamOnPage(page, paper, own, stream, split, views, isContinuation = false) {
+    const ratio = own.ratio;
+    const height = page.height;
+    const out = document.createElement('canvas');
+    out.width = own.canvas.width;
+    out.height = Math.ceil(height * ratio);
+    const ctx = out.getContext('2d', { alpha: false });
+    ctx.fillStyle = own.scan.bgHex;
+    ctx.fillRect(0, 0, out.width, out.height);
+    const header = Math.ceil(own.geo.headerBottom * ratio);
+    if (header > 0) ctx.drawImage(own.source, 0, 0, own.source.width, header, 0, 0, out.width, header);
+    const footerY = Math.floor(own.geo.footerTop * ratio);
+    const footerH = Math.ceil(own.geo.base * ratio) - footerY;
+    const footerAt = Math.floor((height - (own.geo.base - own.geo.footerTop)) * ratio);
+    if (footerH > 0 && own.geo.footerTop < own.geo.base) {
+      ctx.drawImage(own.source, 0, footerY, own.source.width, footerH, 0, footerAt, out.width, footerH);
+      // Na continuação, o número da página de origem some do rodapé.
+      if (isContinuation) {
+        ctx.fillStyle = own.scan.bgHex;
+        own.geo.footer.filter(seg => /^\s*\d+\s*$/.test(seg.text)).forEach(seg => {
+          ctx.fillRect(Math.floor((seg.left - 2) * ratio), Math.floor((seg.top - own.geo.footerTop - 2) * ratio) + footerAt, Math.ceil((seg.right - seg.left + 4) * ratio), Math.ceil((seg.bottom - seg.top + 4) * ratio));
+        });
+      }
+    }
+    const end = Math.min(split ?? stream.bottom, own.geo.footerTop + (height - own.geo.base));
+    const from = Math.floor(own.top * ratio);
+    const to = Math.ceil(Math.max(own.top, end) * ratio);
+    if (to > from) ctx.drawImage(stream.canvas, 0, from, stream.canvas.width, to - from, 0, from, out.width, to - from);
+
+    presentPdfCanvas(paper, out, $('.pdf-canvas', paper), $('.pdf-canvas', paper)?.getAttribute('aria-label'));
+    createThumbnailFromCanvas(page, out);
+
+    // Camada de texto: os trechos fixos da própria página e os que caíram nela.
+    const layer = $('.text-layer', paper);
+    const nodes = isContinuation ? [] : [...own.fixedSpans];
+    nodes.forEach(span => { span.style.top = `${span.dataset.baseTop}px`; });
+    stream.items.forEach(item => {
+      if (item.kind !== 'span') return;
+      let node = item.span;
+      if (item.page !== page || isContinuation) {
+        node = item.span.cloneNode(true);
+        node.dataset.srcPage = item.page.id;
+      }
+      node.style.top = `${item.y}px`;
+      nodes.push(node);
+    });
+    layer.replaceChildren(...nodes);
+
+    // Caixas e textos editados.
+    const overlay = $('.overlay-layer', paper);
+    stream.items.forEach(item => {
+      if (item.kind === 'span') return;
+      const element = item.element;
+      if (item.kind === 'el' || item.hiddenTop < 0.5) {
+        const node = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"]`);
+        if (!node) return;
+        moveNodePreservingFocus(node, overlay);
+        node._offsetY = item.y - element.y;
+        node._clip = item.kind === 'view' && item.h < flowBodyHeight(element) - 0.5 ? item.h : null;
+        applyElementGeometry(node, element);
+        if (item.kind === 'view') addView(views, element.id, 0, node);
+        return;
+      }
+      const tail = tailViewNode(item.page, element, overlay, item.hiddenTop);
+      tail.style.left = `${element.x}px`;
+      tail.style.top = `${item.y}px`;
+      tail.style.width = `${element.w}px`;
+      tail.style.height = `${item.h}px`;
+      tail.style.zIndex = String(element.z ?? 1);
+      tail.firstChild.style.top = `${-item.hiddenTop}px`;
+      addView(views, element.id, item.hiddenTop, tail);
+    });
+    // Elementos próprios da página (continuação também pode ter os seus).
+    if (isContinuation) (page.elements || []).forEach(element => {
+      const node = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"]`);
+      if (node) { node._offsetY = 0; node._clip = null; applyElementGeometry(node, element); }
+    });
+  }
+
+  function addView(views, id, hiddenTop, node) {
+    if (!views.has(id)) views.set(id, []);
+    views.get(id).push({ hiddenTop, node });
+  }
+
+  function restoreOriginalPage(page, paper, views) {
+    const source = sourceCanvases.get(paper);
+    if (source) presentPdfCanvas(paper, source, $('.pdf-canvas', paper));
+    if (source) createThumbnailFromCanvas(page, source);
+    const spans = paper._spans || [];
+    spans.forEach(span => { span.style.top = `${span.dataset.baseTop}px`; });
+    $('.text-layer', paper)?.replaceChildren(...spans);
+    const overlay = $('.overlay-layer', paper);
+    (page.elements || []).forEach(element => {
+      const node = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"]`);
+      if (!node) return;
+      moveNodePreservingFocus(node, overlay);
+      node._offsetY = 0;
+      node._clip = null;
+      applyElementGeometry(node, element);
+      if (element.reflow) addView(views, element.id, 0, node);
+    });
+  }
+
+  // Vista de um pedaço do texto editado que caiu em outra página.
+  function tailViewNode(page, element, overlay, hiddenTop) {
+    const key = `${element.id}:${Math.round(hiddenTop)}`;
+    let tail = $$('.tail-view', overlay).find(node => node.dataset.viewKey === key);
+    if (!tail) {
+      tail = $$('.tail-view').find(node => node.dataset.viewKey === key);
+      if (tail) moveNodePreservingFocus(tail, overlay);
+    }
+    if (!tail) {
+      tail = document.createElement('div');
+      tail.className = 'editor-element flow tail-view';
+      tail.dataset.tailOf = element.id;
+      tail.dataset.pageId = page.id;
+      tail.dataset.type = 'text';
+      tail.dataset.viewKey = key;
+      const body = document.createElement('div');
+      body.className = 'element-body';
+      body.contentEditable = 'true';
+      body.spellcheck = true;
+      body.innerHTML = sanitizeUserHtml(element.html || '');
+      body.addEventListener('focus', () => {
+        activeFlowEditor = body;
+        selectElement(page.id, element.id, false);
+        showFormatBar(body);
+      });
+      body.addEventListener('input', () => {
+        element.html = sanitizeUserHtml(body.innerHTML);
+        syncTailViews(element, body);
+        scheduleSessionSave();
+        scheduleCaretHandoff();
+      });
+      body.addEventListener('paste', event => handlePlainPaste(event, body));
+      tail.append(body);
+      overlay.append(tail);
+    }
+    const body = tail.firstChild;
+    if (document.activeElement !== body && body.innerHTML !== sanitizeUserHtml(element.html || '')) body.innerHTML = sanitizeUserHtml(element.html || '');
+    applyTextElementStyle(body, element);
+    return tail;
+  }
+
+  // Mantém todas as vistas do mesmo bloco com o mesmo conteúdo.
+  function syncTailViews(element, except = null) {
+    const html = sanitizeUserHtml(element.html || '');
+    const main = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"] > .element-body`);
+    [main, ...$$(`.tail-view[data-tail-of="${CSS.escape(element.id)}"] > .element-body`)].forEach(body => {
+      if (!body || body === except || body === document.activeElement) return;
+      if (body.innerHTML !== html) body.innerHTML = html;
+      if (body !== main) applyTextElementStyle(body, element);
+    });
   }
 
   function setPdfPageHeight(page, paper, height) {
@@ -1285,106 +2026,6 @@
     const shell = paper.closest('.page-shell');
     if (shell) shell.style.height = `${height * state.zoom}px`;
     scheduleSessionSave();
-  }
-
-  // Monta a página em altura "virtual" (com tudo o que foi empurrado) e a divide:
-  // a página mantém o tamanho original e o excesso vai para a continuação.
-  function composeReflowCanvas(page, paper, source) {
-    const flows = (page.elements || []).filter(element => element.reflow);
-    const ratio = source.width / page.width;
-    const ops = buildReflowOps(page);
-    paper._reflowOps = ops;
-    paper._split = null;
-    const base = pageBaseHeight(page);
-    setPdfPageHeight(page, paper, base);
-    if (!flows.length) {
-      paper._geo = null;
-      return source;
-    }
-
-    const geo = pageGeometry(page, source, ratio);
-    paper._geo = geo;
-    const shift = Math.max(0, ...ops.map(op => reflowOffsetAt(ops, (op.x0 + op.x1) / 2, geo.lastContent)));
-    const elementsBottom = Math.max(0, ...page.elements.map(element => element.y + (element.reflow ? flowBodyHeight(element) : element.h)));
-    const virtualBottom = Math.max(geo.lastContent + shift, elementsBottom);
-    const W = source.width;
-    const virtualPx = Math.ceil(Math.max(base, virtualBottom + 4) * ratio);
-
-    const virtual = document.createElement('canvas');
-    virtual.width = W;
-    virtual.height = virtualPx;
-    const ctx = virtual.getContext('2d', { alpha: false });
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, W, virtualPx);
-    ctx.drawImage(source, 0, 0);
-    // Apaga o texto original dos parágrafos convertidos (a caixa editável o substitui).
-    flows.forEach(element => {
-      const box = element.reflow.box;
-      ctx.fillStyle = element.reflow.bg || '#ffffff';
-      ctx.fillRect(Math.floor((box.x - 1) * ratio), Math.floor(box.y * ratio), Math.ceil((box.w + 2) * ratio), Math.ceil(box.h * ratio));
-    });
-    // O rodapé sai da área que se desloca e volta depois no lugar original.
-    const footerY = Math.round(geo.footerTop * ratio);
-    const footerH = Math.round(base * ratio) - footerY;
-    let footer = null;
-    if (footerH > 0 && geo.footerTop < base) {
-      footer = document.createElement('canvas');
-      footer.width = W;
-      footer.height = footerH;
-      footer.getContext('2d').drawImage(source, 0, footerY, W, footerH, 0, 0, W, footerH);
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, footerY, W, footerH);
-    }
-
-    const strip = document.createElement('canvas');
-    ops.forEach((op, index) => {
-      const before = reflowOffsetAt(ops.slice(0, index), (op.x0 + op.x1) / 2, op.cut);
-      const sy = Math.round((op.cut + before) * ratio);
-      const sx = clamp(Math.floor(op.x0 * ratio), 0, W);
-      const sw = clamp(Math.ceil(op.x1 * ratio), sx, W) - sx;
-      const dy = Math.round(op.push * ratio);
-      if (sw <= 0 || dy <= 0 || sy >= virtualPx) return;
-      const h = virtualPx - sy - dy;
-      if (h > 0) {
-        strip.width = sw;
-        strip.height = h;
-        strip.getContext('2d').drawImage(virtual, sx, sy, sw, h, 0, 0, sw, h);
-        ctx.drawImage(strip, sx, sy + dy);
-      }
-      // O vão aberto repete a linha de pixels do corte: bordas verticais e fundos de célula continuam.
-      strip.width = sw;
-      strip.height = 1;
-      strip.getContext('2d').drawImage(virtual, sx, sy, sw, 1, 0, 0, sw, 1);
-      ctx.drawImage(strip, 0, 0, sw, 1, sx, sy, sw, dy);
-    });
-
-    const split = virtualBottom > geo.limit + 0.5 ? computeContinuationSplit(page, ops, geo) : null;
-    const out = document.createElement('canvas');
-    out.width = W;
-    out.height = Math.round(base * ratio);
-    const outCtx = out.getContext('2d', { alpha: false });
-    outCtx.fillStyle = '#ffffff';
-    outCtx.fillRect(0, 0, W, out.height);
-    const keepPx = Math.round((split ?? base) * ratio);
-    outCtx.drawImage(virtual, 0, 0, W, keepPx, 0, 0, W, keepPx);
-    if (footer) outCtx.drawImage(footer, 0, footerY);
-
-    if (split != null) {
-      // A continuação começa na mesma margem superior do conteúdo da página.
-      const topC = geo.contentTop;
-      const height = Math.max(base, topC + (virtualBottom - split) + (base - geo.limit));
-      const cont = document.createElement('canvas');
-      cont.width = W;
-      cont.height = Math.round(height * ratio);
-      const contCtx = cont.getContext('2d', { alpha: false });
-      contCtx.fillStyle = '#ffffff';
-      contCtx.fillRect(0, 0, W, cont.height);
-      const fromPx = Math.round(split * ratio);
-      const lengthPx = Math.max(1, virtualPx - fromPx);
-      contCtx.drawImage(virtual, 0, fromPx, W, lengthPx, 0, Math.round(topC * ratio), W, lengthPx);
-      paper._split = { S: split, topC, height, canvas: cont };
-    }
-    return out;
   }
 
   function presentPdfCanvas(paper, visible, current, ariaLabel) {
@@ -1407,51 +2048,13 @@
     }
   }
 
-  function applyReflowOffsetsToTextLayer(paper) {
-    const ops = paper._reflowOps || [];
-    $$('.text-layer span', paper).forEach(span => {
-      const top = Number(span.dataset.baseTop);
-      if (!Number.isFinite(top)) return;
-      // O rodapé fica fixo; o resto acompanha os deslocamentos.
-      const fixed = paper._geo && top >= paper._geo.footerTop;
-      const offset = ops.length && !fixed ? reflowOffsetAt(ops, Number(span.dataset.baseLeft), Number(span.dataset.baseline)) : 0;
-      span.style.top = `${top + offset}px`;
-    });
-  }
-
-  function scheduleReflowCompose(page) {
-    if (reflowFrames.has(page.id)) return;
-    reflowFrames.set(page.id, requestAnimationFrame(() => {
-      reflowFrames.delete(page.id);
-      composeReflowNow(page);
-    }));
-  }
-
-  function composeReflowNow(page) {
-    const paper = $(`#paper-${CSS.escape(page.id)}`);
-    // Uma renderização em andamento já compõe a página ao terminar.
-    if (!paper || paper.dataset.rendered !== '1' || paper.dataset.rendering) return;
-    const current = $('.pdf-canvas', paper);
-    let source = sourceCanvases.get(paper);
-    if (!source) {
-      source = current;
-      sourceCanvases.set(paper, source);
-    }
-    presentPdfCanvas(paper, composeReflowCanvas(page, paper, source), current);
-    applyReflowOffsetsToTextLayer(paper);
-    layoutContinuation(page, paper);
-  }
-
   /* ── Página de continuação ───────────────────────────────────
-   * Quando o conteúdo passa do fim da folha, o excesso aparece numa página de
-   * continuação logo depois (type: 'continuation'). Os dados continuam na página
-   * de origem: a continuação mostra a parte de baixo da imagem "virtual" e os
-   * elementos abaixo do corte. O parágrafo que atravessa o corte aparece nas
-   * duas páginas, como duas vistas editáveis do mesmo texto.
+   * Só aparece quando o texto passa do fim de uma página e a seguinte começa
+   * uma seção nova (ou o documento acaba): o excesso não invade a outra seção.
    */
 
   function continuationOf(page) {
-    return state.pages.find(item => item.type === 'continuation' && item.parentId === page.id) || null;
+    return state.pages.find(item => item.type === 'continuation' && item.parentId === page?.id) || null;
   }
 
   function addContinuationPage(parent) {
@@ -1466,10 +2069,9 @@
     $(`.page-thumb[data-page-id="${CSS.escape(parent.id)}"]`)?.after(createPageThumb(cont, index));
     pageRenderObserver?.observe(shell);
     currentPageObserver?.observe(shell);
-    refreshPageLabels();
     if (!continuationWarned.has(parent.id)) {
       continuationWarned.add(parent.id);
-      showToast(`O texto passou do fim da página ${index}: o restante foi para uma página de continuação.`, 4200);
+      showToast(`O texto passou do fim da página ${index} e a próxima começa outra seção: entrou uma página nova entre elas.`, 4200);
     }
     scheduleSessionSave();
     return cont;
@@ -1480,7 +2082,6 @@
     $(`#shell-${CSS.escape(cont.id)}`)?.remove();
     $(`.page-thumb[data-page-id="${CSS.escape(cont.id)}"]`)?.remove();
     if (state.currentPageId === cont.id) setCurrentPage(cont.parentId, false);
-    refreshPageLabels();
     scheduleSessionSave();
   }
 
@@ -1497,83 +2098,6 @@
       if (meta) meta.innerHTML = `<strong>Página ${index + 1}</strong><small>${escapeHtml(pageLabel(page))}</small>`;
     });
     dom.pageCountLabel.textContent = String(state.pages.length);
-    updatePageSettingsUI();
-  }
-
-  function layoutContinuation(page, paper) {
-    const split = paper._split;
-    let cont = continuationOf(page);
-    if (!split) {
-      routeElementsToPages(page, paper, null, null);
-      $$('.text-layer span.moved', paper).forEach(span => span.classList.remove('moved'));
-      if (cont && !cont.elements.length) removeContinuationPage(cont);
-      else if (cont) {
-        const cPaper = $(`#paper-${CSS.escape(cont.id)}`);
-        if (cPaper) $('.text-layer', cPaper).innerHTML = '';
-      }
-      return;
-    }
-    cont ||= addContinuationPage(page);
-    const cPaper = $(`#paper-${CSS.escape(cont.id)}`);
-    if (!cPaper) return;
-    setPdfPageHeight(cont, cPaper, split.height);
-    presentPdfCanvas(cPaper, split.canvas, $('.pdf-canvas', cPaper));
-    cloneTextLayerToContinuation(page, paper, cPaper, split);
-    routeElementsToPages(page, paper, cPaper, split);
-    createThumbnailFromCanvas(cont, split.canvas);
-  }
-
-  function cloneTextLayerToContinuation(page, paper, cPaper, split) {
-    const layer = $('.text-layer', cPaper);
-    layer.innerHTML = '';
-    $$('.text-layer span', paper).forEach(span => {
-      const top = parseFloat(span.style.top);
-      const moved = top >= split.S - 0.5 && !(paper._geo && Number(span.dataset.baseTop) >= paper._geo.footerTop);
-      span.classList.toggle('moved', moved);
-      if (!moved) return;
-      const clone = span.cloneNode(true);
-      clone.classList.remove('moved');
-      clone.style.top = `${top - split.S + split.topC}px`;
-      clone.addEventListener('dblclick', event => {
-        event.preventDefault();
-        event.stopPropagation();
-        if (state.mode !== 'edit' || span.classList.contains('converted')) return;
-        convertPdfParagraphToOverlay(page, span, paper, event).catch(error => console.error(error));
-      });
-      layer.append(clone);
-    });
-  }
-
-  // Coloca cada elemento da página de origem na página certa (origem ou continuação).
-  function routeElementsToPages(page, paper, cPaper, split) {
-    const pageOverlay = $('.overlay-layer', paper);
-    const contOverlay = cPaper ? $('.overlay-layer', cPaper) : null;
-    const splitIds = new Set();
-    (page.elements || []).forEach(element => {
-      const node = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"]`);
-      if (!node) return;
-      let target = pageOverlay;
-      let offset = 0;
-      let clip = null;
-      if (split && contOverlay) {
-        const height = element.reflow ? flowBodyHeight(element) : element.h;
-        if (element.y >= split.S - 0.5) {
-          target = contOverlay;
-          offset = split.topC - split.S;
-        } else if (element.reflow && element.y + height > split.S + 0.5) {
-          clip = split.S - element.y;
-          splitIds.add(element.id);
-        }
-      }
-      moveNodePreservingFocus(node, target);
-      node._offsetY = offset;
-      node._clip = clip;
-      applyElementGeometry(node, element);
-      if (clip != null) updateTailView(page, element, contOverlay, split);
-    });
-    if (contOverlay) {
-      $$('.tail-view', contOverlay).forEach(tail => { if (!splitIds.has(tail.dataset.tailOf)) tail.remove(); });
-    }
   }
 
   function moveNodePreservingFocus(node, target) {
@@ -1592,58 +2116,8 @@
     }
   }
 
-  // Vista da parte de baixo do parágrafo dividido, no topo da continuação.
-  function updateTailView(page, element, overlay, split) {
-    let tail = $(`.tail-view[data-tail-of="${CSS.escape(element.id)}"]`, overlay);
-    if (!tail) {
-      tail = document.createElement('div');
-      tail.className = 'editor-element flow tail-view';
-      tail.dataset.tailOf = element.id;
-      tail.dataset.pageId = page.id;
-      tail.dataset.type = 'text';
-      const body = document.createElement('div');
-      body.className = 'element-body';
-      body.contentEditable = state.mode === 'edit' ? 'true' : 'false';
-      body.spellcheck = true;
-      body.addEventListener('focus', () => {
-        activeFlowEditor = body;
-        selectElement(page.id, element.id, false);
-      });
-      body.addEventListener('pointerdown', () => {
-        if (state.mode === 'edit') selectElement(page.id, element.id, false);
-      });
-      body.addEventListener('input', () => {
-        element.html = sanitizeUserHtml(body.innerHTML);
-        const main = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"] .element-body`);
-        if (main) main.innerHTML = element.html;
-        scheduleSessionSave();
-        scheduleCaretHandoff();
-      });
-      body.addEventListener('paste', event => handlePlainPaste(event, body));
-      tail.append(body);
-      overlay.append(tail);
-    }
-    const body = tail.firstChild;
-    if (document.activeElement !== body && body.innerHTML !== sanitizeUserHtml(element.html || '')) body.innerHTML = sanitizeUserHtml(element.html || '');
-    applyTextElementStyle(body, element);
-    const hidden = split.S - element.y;
-    tail.style.left = `${element.x}px`;
-    tail.style.top = `${split.topC}px`;
-    tail.style.width = `${element.w}px`;
-    tail.style.height = `${Math.max(0, flowBodyHeight(element) - hidden)}px`;
-    tail.style.zIndex = String(element.z ?? 1);
-    tail.style.opacity = String(element.opacity ?? 1);
-    body.style.top = `${-hidden}px`;
-  }
+  /* ── Cursor entre as vistas de um bloco dividido entre páginas ── */
 
-  function syncTailViews(element) {
-    $$(`.tail-view[data-tail-of="${CSS.escape(element.id)}"] .element-body`).forEach(body => {
-      if (document.activeElement !== body) body.innerHTML = sanitizeUserHtml(element.html || '');
-      applyTextElementStyle(body, element);
-    });
-  }
-
-  // Quando o cursor entra na parte escondida de uma vista, passa para a outra.
   function scheduleCaretHandoff() {
     requestAnimationFrame(() => requestAnimationFrame(handOffCaret));
   }
@@ -1652,7 +2126,7 @@
     const rects = range.getClientRects();
     if (rects.length) return rects[rects.length - 1];
     const probe = document.createElement('span');
-    probe.textContent = '\u200b';
+    probe.textContent = '​';
     const clone = range.cloneRange();
     clone.insertNode(probe);
     const rect = probe.getBoundingClientRect();
@@ -1683,16 +2157,19 @@
     if (!selection.rangeCount || !selection.isCollapsed) return;
     const range = selection.getRangeAt(0);
     const container = range.startContainer.nodeType === Node.TEXT_NODE ? range.startContainer.parentElement : range.startContainer;
-    const body = container?.closest?.('.editor-element.flow .element-body');
+    const body = container?.closest?.('.editor-element.flow > .element-body');
     if (!body) return;
     const node = body.parentElement;
-    const isTail = node.classList.contains('tail-view');
-    const id = isTail ? node.dataset.tailOf : node.dataset.elementId;
+    const id = node.dataset.tailOf || node.dataset.elementId;
+    const list = flowViews.get(id);
+    if (!list || list.length < 2) return;
+    const index = list.findIndex(view => view.node === node);
+    if (index < 0) return;
     const rect = caretRect(range);
     const box = node.getBoundingClientRect();
     let target = null;
-    if (!isTail && node._clip != null && rect.top >= box.bottom - 1) target = $(`.tail-view[data-tail-of="${CSS.escape(id)}"] .element-body`);
-    else if (isTail && rect.bottom <= box.top + 1) target = $(`.editor-element[data-element-id="${CSS.escape(id)}"] .element-body`);
+    if (rect.top >= box.bottom - 1 && list[index + 1]) target = list[index + 1].node.firstChild;
+    else if (rect.bottom <= box.top + 1 && list[index - 1]) target = list[index - 1].node.firstChild;
     if (!target) return;
     const path = nodePath(body, range.startContainer);
     const twin = path && nodeAtPath(target, path);
@@ -1706,43 +2183,14 @@
     target.parentElement.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }
 
-  // Move para baixo (ou de volta para cima) os elementos abaixo do corte de um parágrafo.
-  function shiftElementsBelow(page, element, delta) {
-    if (Math.abs(delta) < 0.25) return;
-    const flow = element.reflow;
-    const opsAbove = buildReflowOps(page).filter(op => op.cut < flow.cut - 0.5);
-    const cutOnScreen = flow.cut + reflowOffsetAt(opsAbove, (flow.x0 + flow.x1) / 2, flow.cut);
-    page.elements.forEach(other => {
-      if (other === element) return;
-      const centerX = other.x + other.w / 2;
-      if (other.y < cutOnScreen - 0.5 || centerX < flow.x0 || centerX > flow.x1) return;
-      other.y += delta;
-      const node = $(`.editor-element[data-element-id="${CSS.escape(other.id)}"]`);
-      if (node) applyElementGeometry(node, other);
-    });
-  }
-
-  function groupPush(page, flow) {
-    return (page.elements || []).reduce((max, element) => {
-      const other = element.reflow;
-      if (!other || Math.abs(other.cut - flow.cut) >= 1 || other.x0 >= flow.x1 || flow.x0 >= other.x1) return max;
-      return Math.max(max, other.pushed || 0);
-    }, 0);
-  }
+  /* ── Conversão do texto em bloco editável ───────────────────── */
 
   function updateReflowElement(page, element, node) {
-    const flow = element.reflow;
-    if (!flow || pendingReflow.has(element.id) || !node.isConnected) return;
-    // Mede o corpo: o nó pode estar recortado no fim da página.
-    const height = $('.element-body', node)?.offsetHeight || node.offsetHeight;
-    if (!height) return;
+    if (!element.reflow || pendingReflow.has(element.id) || !node.isConnected) return;
+    const height = $('.element-body', node)?.offsetHeight ?? node.offsetHeight;
+    if (Math.abs(height - (element.h || 0)) < 0.25) return;
     element.h = height;
-    const push = Math.max(0, Math.round((height - flow.baseH - flow.free) * 100) / 100);
-    if (Math.abs(push - (flow.pushed || 0)) < 0.25) return;
-    const before = groupPush(page, flow);
-    flow.pushed = push;
-    shiftElementsBelow(page, element, groupPush(page, flow) - before);
-    scheduleReflowCompose(page);
+    scheduleFlowLayout();
     scheduleSessionSave();
   }
 
@@ -1756,87 +2204,114 @@
     reflowObserver.observe($('.element-body', node));
   }
 
-  async function loadElementFonts(style) {
+  async function loadFontsFor(fonts) {
     if (!document.fonts?.load) return;
-    const size = Math.max(1, Math.round(style.fontSize || 12));
-    const loads = ['normal 400', 'normal 700', 'italic 400', 'italic 700']
-      .map(variant => document.fonts.load(`${variant} ${size}px ${style.fontFamily}`).catch(() => null));
+    const loads = [...new Set(fonts)].map(spec => document.fonts.load(spec).catch(() => null));
     await Promise.race([Promise.all(loads), new Promise(resolve => setTimeout(resolve, 2500))]);
   }
 
-  // Ajusta o espaçamento entre letras para a fonte substituta quebrar as linhas
-  // como o original (mesmo número de linhas).
-  function calibrateLetterSpacing(element, node, body, targetLines) {
-    const style = element.style;
-    const linePx = style.fontSize * style.lineHeight;
-    const lineCount = () => Math.round(node.offsetHeight / linePx);
+  // Ajusta o espaçamento entre letras de um parágrafo para a fonte quebrar as
+  // linhas como no original (mesmo número de linhas).
+  function calibrateParagraph(div, targetLines) {
+    const fs = parseFloat(div.style.fontSize) || 12;
+    const linePx = fs * (parseFloat(div.style.lineHeight) || 1.2);
+    const lineCount = () => Math.round(div.offsetHeight / linePx);
     const apply = value => {
-      style.letterSpacing = Math.abs(value) < 0.004 * style.fontSize ? 0 : Math.round(value * 1000) / 1000;
-      body.style.letterSpacing = `${style.letterSpacing}px`;
+      div.style.letterSpacing = Math.abs(value) < 0.004 * fs ? '' : `${Math.round(value * 1000) / 1000}px`;
       return lineCount();
     };
     const initial = apply(0);
-    if (initial === targetLines) return initial;
-    let low = initial > targetLines ? -0.08 * style.fontSize : 0;
-    let high = initial > targetLines ? 0 : 0.06 * style.fontSize;
+    if (initial === targetLines) return;
+    let low = initial > targetLines ? -0.08 * fs : 0;
+    let high = initial > targetLines ? 0 : 0.06 * fs;
     for (let i = 0; i < 8; i++) {
       const mid = (low + high) / 2;
       const count = apply(mid);
-      if (count === targetLines) return count;
+      if (count === targetLines) return;
       if (count > targetLines) high = mid;
       else low = mid;
     }
-    // Sem acerto exato: no mínimo não passa do número de linhas original (ou fica sem ajuste).
-    return apply(initial > targetLines ? low : 0);
+    apply(initial > targetLines ? low : 0);
   }
 
-  async function convertPdfParagraphToOverlay(page, span, paper, event) {
+  function elementForItem(page, index) {
+    return (page.elements || []).find(element => element.reflow?.items?.includes(index)) || null;
+  }
+
+  // Transforma o bloco do segmento numa caixa editável. Devolve o elemento e o
+  // mapa trecho do PDF → posição no texto da caixa.
+  async function convertBlock(page, startSeg, options = {}) {
+    const existing = elementForItem(page, startSeg.items[0].index);
+    if (existing) return { element: existing, offsets: existing._offsets || new Map() };
+    await ensurePdfPageRendered(page.id);
+    const paper = $(`#paper-${CSS.escape(page.id)}`);
+    const source = paper && sourceCanvases.get(paper);
     const model = getTextModel(page);
-    const startSeg = model?.segOfItem.get(Number(span.dataset.itemIndex));
-    if (!startSeg) return convertPdfTextToOverlay(page, span, paper);
-    const para = detectParagraph(model, startSeg);
-    const items = para.lines.flatMap(line => line.items);
-    if (items.some(item => isTextItemConverted(page, item.index))) return convertPdfTextToOverlay(page, span, paper);
+    if (!source || !model) return null;
+    const scan = pageScan(page, source);
+    const geo = pageGeometry(page, source);
+    if (geo.fixed.has(startSeg)) return null;
+    const block = detectBlock(model, startSeg, scan, geo);
+    const paras = block.paras;
+    const items = paras.flatMap(para => para.lines.flatMap(line => line.items));
+    if (items.some(item => isTextItemConverted(page, item.index))) return null;
+    if (block.embedded) paras[0].colRight = Math.max(paras[0].right, cellRight(paras[0], scan, model));
 
-    const source = sourceCanvases.get(paper) || $('.pdf-canvas', paper);
-    const ratio = source.width / page.width;
-    const box = { x: para.left, y: para.top, w: para.right - para.left, h: para.bottom - para.top };
-    const colors = sampleParagraphColors(source, ratio, box);
-    const cut = computeReflowCut(model, para, source, ratio, page);
-    const baseFont = dominantFont(para);
-    const fs = para.fs;
-    const justify = para.lines.length >= 2 && para.lines.slice(0, -1).every(line => para.colRight - line.right <= 0.6 * fs);
-
-    pushHistory();
-    const element = createTextElement(page, {
-      x: para.left,
-      y: para.top,
-      w: para.colRight - para.left + 1,
-      h: box.h,
-      html: paragraphHtml(para, baseFont),
-      fontSize: Math.round(fs * 100) / 100,
-      fontFamily: baseFont.css,
-      fontWeight: baseFont.bold ? '700' : '400',
-      fontStyle: baseFont.italic ? 'italic' : 'normal',
-      color: colors.text,
-      background: 'transparent',
-      lineHeight: Math.round((para.pitch / fs) * 1000) / 1000,
-      textAlign: justify ? 'justify' : 'left'
+    const ratio = scan.ratio;
+    const left = Math.min(...paras.map(para => para.left));
+    const right = Math.max(...paras.map(para => para.colRight));
+    const offsets = new Map();
+    const fontSpecs = [];
+    let textLength = 0;
+    const parts = paras.map(para => {
+      const font = dominantFont(para);
+      const fs = Math.round(para.fs * 100) / 100;
+      const box = inkBox(para, scan, model);
+      const colors = sampleParagraphColors(source, ratio, box);
+      const content = paragraphContent(para, font);
+      content.offsets.forEach((value, index) => offsets.set(index, { ...value, start: value.start + textLength }));
+      textLength += content.text.length;
+      const justify = para.lines.length >= 2 && para.lines.slice(0, -1).every(line => para.colRight - line.right <= 0.6 * para.fs);
+      const lineHeight = Math.round((para.pitch / para.fs) * 1000) / 1000;
+      const indent = para.firstLeft - para.bodyLeft;
+      const pad = Math.max(0, para.bodyLeft - left);
+      ['normal 400', 'normal 700', 'italic 400', `normal ${font.weight}`, `${font.italic ? 'italic' : 'normal'} ${font.weight}`]
+        .forEach(variant => fontSpecs.push(`${variant} ${Math.round(fs)}px ${font.css}`));
+      const style = `font-family:${font.css.replace(/"/g, "'")};font-size:${fs}px;font-weight:${font.weight};font-style:${font.italic ? 'italic' : 'normal'};color:${colors.text};line-height:${lineHeight};text-align:${justify ? 'justify' : 'left'}${indent ? `;text-indent:${Math.round(indent * 100) / 100}px` : ''}${pad ? `;padding-left:${Math.round(pad * 100) / 100}px` : ''}`;
+      return { para, font, fs, box, colors, content, style, lineHeight };
     });
-    element.style.paddingLeft = Math.max(0, para.bodyLeft - para.left);
-    element.style.textIndent = para.firstLeft - para.bodyLeft;
+    const first = parts[0];
+    const cut = block.embedded
+      ? computeReflowCut(model, paras[0], source, ratio, page)
+      : { cut: Math.max(...paras.map(para => para.bottom)) + 1, x0: 0, x1: page.width, free: 0 };
+
+    if (options.history !== false) pushHistory();
+    const element = createTextElement(page, {
+      x: left,
+      y: first.para.top,
+      w: right - left + 1,
+      h: Math.max(...paras.map(para => para.bottom)) - first.para.top,
+      html: parts.map(part => `<div style="${part.style}">${part.content.html}</div>`).join(''),
+      fontSize: first.fs,
+      fontFamily: first.font.css,
+      fontWeight: String(first.font.weight),
+      fontStyle: first.font.italic ? 'italic' : 'normal',
+      color: first.colors.text,
+      background: 'transparent',
+      lineHeight: first.lineHeight,
+      textAlign: 'left'
+    });
     element.reflow = {
       items: items.map(item => item.index),
-      box,
-      lines: para.lines.length,
+      paras: parts.map(part => ({ box: part.box, lines: part.para.lines.length })),
+      box: { x: left, y: Math.min(...paras.map(p => p.top)), w: right - left, h: Math.max(...paras.map(p => p.bottom)) - Math.min(...paras.map(p => p.top)) },
+      embedded: block.embedded,
       cut: cut.cut,
       x0: cut.x0,
       x1: cut.x1,
       free: cut.free,
-      bg: colors.bg,
-      margin: clamp(model.minLeft, 30, 110),
-      baseH: box.h,
-      pushed: 0
+      bg: parts[0].colors.bg,
+      baseH: 0
     };
 
     pendingReflow.add(element.id);
@@ -1844,40 +2319,281 @@
     const node = renderElement(page, element);
     node.style.visibility = 'hidden';
     $('.overlay-layer', paper).append(node);
+    const body = $('.element-body', node);
     try {
-      await loadElementFonts(element.style);
-      const body = $('.element-body', node);
-      const count = calibrateLetterSpacing(element, node, body, para.lines.length);
-      // Alinha a primeira linha de base da caixa com a do texto original.
-      const marker = document.createElement('span');
-      marker.style.cssText = 'display:inline-block;width:0;height:0;vertical-align:baseline';
-      body.prepend(marker);
-      const baselineOffset = marker.offsetTop;
-      marker.remove();
-      const firstBaseline = para.lines[0].baseline;
-      element.y = firstBaseline + reflowOffsetAt(buildReflowOps(page), para.left, firstBaseline) - baselineOffset;
+      await loadFontsFor(fontSpecs);
+      const divs = [...body.children];
+      divs.forEach((div, i) => calibrateParagraph(div, paras[i].lines.length));
+      // Alinha a primeira linha de base de cada parágrafo com a do original.
+      const baselineOf = div => {
+        const marker = document.createElement('span');
+        marker.style.cssText = 'display:inline-block;width:0;height:0;vertical-align:baseline';
+        div.prepend(marker);
+        const offset = marker.offsetTop;
+        marker.remove();
+        return offset;
+      };
+      element.y = paras[0].lines[0].baseline - baselineOf(divs[0]);
+      divs.forEach((div, i) => {
+        if (!i) return;
+        const target = paras[i].lines[0].baseline - element.y;
+        const delta = target - baselineOf(div);
+        div.style.marginTop = `${Math.round(Math.max(0, delta) * 100) / 100}px`;
+      });
+      element.html = sanitizeUserHtml(body.innerHTML);
       applyElementGeometry(node, element);
-      element.h = node.offsetHeight;
-      element.reflow.baseH = count === para.lines.length ? element.h : para.lines.length * element.style.fontSize * element.style.lineHeight;
+      element.h = body.offsetHeight;
+      element.reflow.baseH = element.h;
     } finally {
       pendingReflow.delete(element.id);
       node.style.visibility = '';
     }
+    element._offsets = offsets;
+    const indexSet = new Set(element.reflow.items.map(String));
+    $$('.text-layer span').forEach(span => {
+      if ((span.dataset.srcPage || span.closest('.paper')?.dataset.pageId) === page.id && indexSet.has(span.dataset.itemIndex)) span.classList.add('converted');
+    });
+    (paper._spans || []).forEach(span => { if (indexSet.has(span.dataset.itemIndex)) span.classList.add('converted'); });
+    await scheduleFlowLayout();
+    scheduleSessionSave();
+    return { element, offsets };
+  }
 
-    items.forEach(item => $(`.text-layer span[data-item-index="${item.index}"]`, paper)?.classList.add('converted'));
-    updateReflowElement(page, element, node);
-    composeReflowNow(page);
-    selectElement(page.id, element.id, false);
-    const body = $('.element-body', node);
-    body.focus();
-    const range = event && document.caretRangeFromPoint?.(event.clientX, event.clientY);
+  // Célula de tabela: a largura vem das bordas verticais dos dois lados (o
+  // recuo da esquerda vale também para a direita).
+  function cellRight(para, scan, model) {
+    const top = Math.floor(para.top) - 2;
+    const bottom = Math.ceil(para.bottom) + 2;
+    const own = new Set(para.lines);
+    const obstacle = Math.min(scan.W, ...model.segments
+      .filter(seg => !own.has(seg) && seg.left >= para.right - 0.5 && seg.bottom > para.top && seg.top < para.bottom)
+      .map(seg => seg.left));
+    const isBorder = c => {
+      let rows = 0;
+      let hits = 0;
+      for (let y = top; y <= bottom; y++) {
+        rows++;
+        if (scan.ink[y * scan.cols + c]) hits++;
+      }
+      return rows > 0 && hits >= rows * 0.95;
+    };
+    const firstRight = Math.floor(para.right / scan.BW) + 1;
+    let rightBorder = null;
+    for (let c = firstRight; c < scan.cols && c * scan.BW < obstacle; c++) {
+      if (isBorder(c)) { rightBorder = c * scan.BW; break; }
+    }
+    if (rightBorder == null) return para.colRight;
+    let leftBorder = null;
+    for (let c = Math.floor(para.left / scan.BW) - 1; c >= 0 && para.left - c * scan.BW < 6 * para.fs; c--) {
+      if (isBorder(c)) { leftBorder = (c + 1) * scan.BW; break; }
+    }
+    const padding = leftBorder != null ? clamp(para.left - leftBorder, 2, 3 * para.fs) : 0.6 * para.fs;
+    return Math.max(para.colRight, rightBorder - padding);
+  }
+
+  // Área do parágrafo pela tinta real: inclui acentos acima e descendentes abaixo
+  // da altura estimada pela fonte, sem entrar nas linhas vizinhas.
+  function inkBox(para, scan, model) {
+    const own = new Set(para.lines);
+    const x0 = para.left - 1;
+    const x1 = para.right + 1;
+    const others = model.segments.filter(seg => !own.has(seg) && seg.right > x0 && seg.left < x1);
+    const taken = y => others.some(seg => y >= seg.top - 0.5 && y <= seg.bottom + 0.5);
+    let top = para.top;
+    let bottom = para.bottom;
+    const reach = 0.45 * para.fs;
+    while (top > para.top - reach && scan.rowInk(top - 1, x0, x1) && !taken(top - 1)) top -= 1;
+    while (bottom < para.bottom + reach && scan.rowInk(bottom + 1, x0, x1) && !taken(bottom + 1)) bottom += 1;
+    return { x: para.left, y: top, w: para.right - para.left, h: bottom - top };
+  }
+
+  function mainBody(element) {
+    return $(`.editor-element[data-element-id="${CSS.escape(element.id)}"] > .element-body`);
+  }
+
+  // Posição no texto da caixa → nó de texto e deslocamento.
+  function textPosition(root, offset) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    let last = null;
+    while ((node = walker.nextNode())) {
+      if (offset <= node.length) return { node, offset };
+      offset -= node.length;
+      last = node;
+    }
+    return last ? { node: last, offset: last.length } : { node: root, offset: root.childNodes.length };
+  }
+
+  // Clique num texto do PDF: vira editável com o cursor onde se clicou.
+  async function editTextAtPoint(span, event) {
+    const paper = span.closest('.paper');
+    const page = getPage(span.dataset.srcPage || paper?.dataset.pageId);
+    if (!page || page.type !== 'pdf') return;
+    const model = getTextModel(page);
+    const seg = model?.segOfItem.get(Number(span.dataset.itemIndex));
+    if (!seg) return;
+    const { clientX, clientY } = event;
+    hideHoverBox();
+    const result = await convertBlock(page, seg);
+    if (!result) {
+      showToast('Este trecho faz parte do cabeçalho, do rodapé ou de um desenho e não pode ser editado como texto.', 3200);
+      return;
+    }
+    const range = document.caretRangeFromPoint?.(clientX, clientY);
+    const body = range?.startContainer?.parentElement?.closest?.('.editor-element.flow > .element-body') || mainBody(result.element);
+    if (!body) return;
+    body.focus({ preventScroll: true });
     if (range && body.contains(range.startContainer)) {
       const selection = window.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
     }
+    selectElement(page.id, result.element.id, false);
+    showFormatBar(body);
+  }
+
+  // Ponta de uma seleção feita no texto da página: trecho do PDF e posição nele.
+  function selectionEndpoint(container, offset, atEnd) {
+    let node = container;
+    if (node.nodeType !== Node.TEXT_NODE) {
+      const child = node.childNodes[atEnd ? offset - 1 : offset];
+      const span = (child?.nodeType === Node.TEXT_NODE ? child.parentElement : child)?.closest?.('.text-layer span');
+      if (span) return { span, offset: atEnd ? span.textContent.length : 0 };
+      const own = node.closest?.('.text-layer span');
+      return own ? { span: own, offset: atEnd ? own.textContent.length : 0 } : null;
+    }
+    const span = node.parentElement?.closest('.text-layer span');
+    return span ? { span, offset } : null;
+  }
+
+  // Seleção no texto da página + tecla: converte os blocos envolvidos e aplica
+  // a edição (apagar, digitar por cima, Enter) dentro deles.
+  async function editPageSelection(range, insert) {
+    const spans = $$('.text-layer span', dom.pagesHost).filter(span => !span.classList.contains('converted') && range.intersectsNode(span));
+    if (!spans.length) return false;
+    const start = selectionEndpoint(range.startContainer, range.startOffset, false) || { span: spans[0], offset: 0 };
+    const end = selectionEndpoint(range.endContainer, range.endOffset, true) || { span: spans[spans.length - 1], offset: spans[spans.length - 1].textContent.length };
+    const spanPage = span => getPage(span.dataset.srcPage || span.closest('.paper')?.dataset.pageId);
+    // Blocos na ordem em que aparecem.
+    const blocks = [];
+    for (const span of spans) {
+      const page = spanPage(span);
+      const seg = page?.type === 'pdf' ? getTextModel(page)?.segOfItem.get(Number(span.dataset.itemIndex)) : null;
+      if (!seg) continue;
+      if (blocks.some(block => block.page === page && block.items?.has(Number(span.dataset.itemIndex)))) continue;
+      const existing = elementForItem(page, Number(span.dataset.itemIndex));
+      if (existing) continue;
+      const paper = $(`#paper-${CSS.escape(page.id)}`);
+      const source = sourceCanvases.get(paper);
+      if (!source) continue;
+      const geo = pageGeometry(page, source);
+      if (geo.fixed.has(seg)) continue;
+      const detected = detectBlock(getTextModel(page), seg, pageScan(page, source), geo);
+      blocks.push({ page, seg, items: new Set(detected.paras.flatMap(para => para.lines.flatMap(line => line.items.map(item => item.index)))) });
+      if (blocks.length > 20) {
+        showToast('Selecione um trecho menor (até cerca de 20 blocos de texto por vez).', 3200);
+        return true;
+      }
+    }
+    if (!blocks.length) return false;
+    pushHistory();
+    const converted = [];
+    for (const block of blocks) {
+      const result = await convertBlock(block.page, block.seg, { history: false });
+      if (result) converted.push({ ...block, ...result });
+    }
+    if (!converted.length) return true;
+    const position = (block, endpoint, fallback) => {
+      if (!endpoint || spanPage(endpoint.span) !== block.page) return fallback;
+      const info = block.offsets.get(Number(endpoint.span.dataset.itemIndex));
+      if (!info || !block.items.has(Number(endpoint.span.dataset.itemIndex))) return fallback;
+      return info.start + clamp(endpoint.offset - info.trim, 0, info.length);
+    };
+    let caret = null;
+    for (let i = converted.length - 1; i >= 0; i--) {
+      const block = converted[i];
+      const body = mainBody(block.element);
+      if (!body) continue;
+      const length = body.textContent.length;
+      const from = position(block, start, 0);
+      const to = position(block, end, length);
+      body.focus({ preventScroll: true });
+      const a = textPosition(body, Math.min(from, to));
+      const b = textPosition(body, Math.max(from, to));
+      const selection = window.getSelection();
+      const target = document.createRange();
+      target.setStart(a.node, a.offset);
+      target.setEnd(b.node, b.offset);
+      selection.removeAllRanges();
+      selection.addRange(target);
+      if (!target.collapsed) document.execCommand('delete', false);
+      if (i === 0) caret = body;
+    }
+    if (caret && insert) {
+      if (insert === '\n') document.execCommand('insertParagraph', false);
+      else document.execCommand('insertText', false, insert);
+    }
+    converted.forEach(block => {
+      const body = mainBody(block.element);
+      if (body) {
+        block.element.html = sanitizeUserHtml(body.innerHTML);
+        syncTailViews(block.element, body);
+      }
+    });
+    if (caret) {
+      selectElement(converted[0].page.id, converted[0].element.id, false);
+      showFormatBar(caret);
+    }
     scheduleSessionSave();
-    showToast('Parágrafo editável: o restante da página se ajusta ao texto.');
+    return true;
+  }
+
+  // Contorno do bloco sob o mouse, como nos editores de PDF.
+  let hoverKey = '';
+  function showHoverBox(span) {
+    const paper = span.closest('.paper');
+    const page = getPage(span.dataset.srcPage || paper?.dataset.pageId);
+    const model = page?.type === 'pdf' ? getTextModel(page) : null;
+    const seg = model?.segOfItem.get(Number(span.dataset.itemIndex));
+    const source = page && sourceCanvases.get($(`#paper-${CSS.escape(page.id)}`));
+    if (!seg || !source || span.classList.contains('converted')) return hideHoverBox();
+    const geo = pageGeometry(page, source);
+    if (geo.fixed.has(seg)) return hideHoverBox();
+    const key = `${page.id}:${seg.id}:${paper.id}`;
+    if (key === hoverKey) return;
+    hoverKey = key;
+    model.blockCache ||= new Map();
+    if (!model.blockCache.has(seg.id)) {
+      const block = detectBlock(model, seg, pageScan(page, source), geo);
+      model.blockCache.set(seg.id, new Set(block.paras.flatMap(para => para.lines.flatMap(line => line.items.map(item => String(item.index))))));
+    }
+    const indexes = model.blockCache.get(seg.id);
+    const rects = $$('.text-layer span', paper)
+      .filter(node => indexes.has(node.dataset.itemIndex) && (node.dataset.srcPage || paper.dataset.pageId) === page.id)
+      .map(node => node.getBoundingClientRect())
+      .filter(rect => rect.width > 0);
+    if (!rects.length) return hideHoverBox();
+    const zoom = state.zoom || 1;
+    const origin = paper.getBoundingClientRect();
+    const box = {
+      left: (Math.min(...rects.map(r => r.left)) - origin.left) / zoom - 4,
+      top: (Math.min(...rects.map(r => r.top)) - origin.top) / zoom - 3,
+      right: (Math.max(...rects.map(r => r.right)) - origin.left) / zoom + 4,
+      bottom: (Math.max(...rects.map(r => r.bottom)) - origin.top) / zoom + 3
+    };
+    let hover = $('.hover-box', paper);
+    if (!hover) {
+      hideHoverBox();
+      hover = document.createElement('div');
+      hover.className = 'hover-box';
+      $('.overlay-layer', paper).append(hover);
+    }
+    Object.assign(hover.style, { left: `${box.left}px`, top: `${box.top}px`, width: `${box.right - box.left}px`, height: `${box.bottom - box.top}px` });
+  }
+
+  function hideHoverBox() {
+    hoverKey = '';
+    $$('.hover-box').forEach(node => node.remove());
   }
 
   function createThumbnailFromCanvas(page, sourceCanvas) {
@@ -1927,20 +2643,14 @@
 
   function updatePageSettingsUI() {
     const page = getPage();
-    const isBlank = page?.type === 'blank';
-    dom.marginPreset.disabled = !isBlank;
-    dom.lineHeightSelect.disabled = !isBlank;
-    $('#applyPageSettingsBtn').disabled = !isBlank;
-    if (isBlank) {
-      dom.marginPreset.value = page.marginPreset || 'normal';
-      dom.lineHeightSelect.value = String(page.lineHeight || 1.5);
-    }
     const index = getCurrentPageIndex();
-    $('#movePageUpBtn').disabled = index <= 0;
-    $('#movePageDownBtn').disabled = index >= state.pages.length - 1;
-    $('#deletePageBtn').disabled = !state.pages.length;
-    $('#duplicatePageBtn').disabled = !state.pages.length;
+    const isContinuation = page?.type === 'continuation';
+    $('#movePageUpBtn').disabled = index <= 0 || isContinuation;
+    $('#movePageDownBtn').disabled = index >= state.pages.length - 1 || isContinuation;
+    $('#deletePageBtn').disabled = !state.pages.length || isContinuation;
+    $('#duplicatePageBtn').disabled = !state.pages.length || isContinuation;
   }
+
 
   function renderElement(page, element) {
     const node = document.createElement('div');
@@ -2162,52 +2872,94 @@
     const node = $(`.editor-element[data-element-id="${CSS.escape(elementId)}"]`);
     node?.classList.add('selected');
     updateSelectionInspector();
-    if (showToolbar) positionFloatToolbar(node);
+    const element = getElement(elementId)?.element;
+    if (element?.type === 'text') {
+      dom.pageFloatToolbar.classList.add('hidden');
+      if (showToolbar) showFormatBar($('.element-body', node));
+    } else {
+      hideFormatBar();
+      if (showToolbar) positionFloatToolbar(node);
+    }
   }
+
 
   function clearSelection() {
     selectedElementId = null;
     $$('.editor-element.selected').forEach(node => node.classList.remove('selected'));
     dom.pageFloatToolbar.classList.add('hidden');
-    updateSelectionInspector();
+    hideFormatBar();
   }
 
+
   function positionFloatToolbar(node) {
-    if (!node || state.mode !== 'edit') {
+    if (!node) {
       dom.pageFloatToolbar.classList.add('hidden');
       return;
     }
+    dom.pageFloatToolbar.classList.remove('hidden');
     const rect = node.getBoundingClientRect();
-    const toolbarWidth = 250;
-    const left = clamp(rect.left + rect.width / 2 - toolbarWidth / 2, 10, window.innerWidth - toolbarWidth - 10);
-    const top = Math.max(68, rect.top - 40);
+    const width = dom.pageFloatToolbar.offsetWidth || 220;
+    const left = clamp(rect.left + rect.width / 2 - width / 2, 10, window.innerWidth - width - 10);
+    const top = Math.max(64, rect.top - 46);
     dom.pageFloatToolbar.style.left = `${left}px`;
     dom.pageFloatToolbar.style.top = `${top}px`;
-    dom.pageFloatToolbar.classList.remove('hidden');
   }
+
+  // Barra de formatação: aparece junto do texto que está sendo editado.
+  function showFormatBar(body) {
+    if (!body) return;
+    const holder = body.closest('.editor-element');
+    const id = holder?.dataset.elementId || holder?.dataset.tailOf;
+    const element = id ? getElement(id)?.element : null;
+    const action = $('#formatActionBtn');
+    action.classList.toggle('hidden', !element);
+    if (element) {
+      action.textContent = element.reflow ? 'Restaurar original' : 'Excluir caixa';
+      action.title = element.reflow ? 'Desfaz as edições deste bloco e volta ao texto original do PDF' : 'Remove esta caixa de texto';
+    }
+    dom.formatBar.classList.remove('hidden');
+    dom.formatBar._target = body;
+    positionFormatBar();
+    syncFormatBarFromSelection();
+  }
+
+  function hideFormatBar() {
+    dom.formatBar.classList.add('hidden');
+    dom.formatBar._target = null;
+  }
+
+  // Fica centralizada logo abaixo da barra superior: nunca cobre o texto editado.
+  function positionFormatBar() {
+    const body = dom.formatBar._target;
+    if (!body || !body.isConnected || dom.formatBar.classList.contains('hidden')) return;
+    const area = dom.workspace.getBoundingClientRect();
+    const width = dom.formatBar.offsetWidth || 460;
+    dom.formatBar.style.left = `${Math.max(area.left + 10, area.left + (area.width - width) / 2)}px`;
+    dom.formatBar.style.top = `${area.top + 10}px`;
+  }
+
+
+  // Mostra na barra a fonte, o tamanho e a cor do ponto onde está o cursor.
+  function syncFormatBarFromSelection() {
+    if (dom.formatBar.classList.contains('hidden')) return;
+    const selection = window.getSelection();
+    if (!selection.rangeCount) return;
+    let node = selection.getRangeAt(0).startContainer;
+    if (node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+    if (!node?.closest?.('.element-body, .flow-editor')) return;
+    const style = getComputedStyle(node);
+    const family = style.fontFamily.split(',')[0].replace(/["']/g, '').trim();
+    $('#fontFamily').value = [...$('#fontFamily').options].some(option => option.value === family) ? family : '';
+    $('#fontSize').value = String(Math.round(parseFloat(style.fontSize) * 2) / 2);
+    $('#textColor').value = toHexColor(style.color);
+  }
+
 
   function updateSelectionInspector() {
-    const result = getElement();
-    const hasSelection = Boolean(result);
-    dom.noSelectionHint.classList.toggle('hidden', hasSelection);
-    dom.selectionControls.classList.toggle('hidden', !hasSelection);
-    if (!result) return;
-    const { element } = result;
-    $('#elementX').value = Math.round(element.x);
-    $('#elementY').value = Math.round(element.y);
-    $('#elementW').value = Math.round(element.w);
-    $('#elementH').value = Math.round(element.h);
-    $('#elementOpacity').value = String(element.opacity ?? 1);
-
-    if (element.type === 'text') {
-      $('#fontFamily').value = findSelectValue($('#fontFamily'), element.style?.fontFamily) || $('#fontFamily').value;
-      $('#fontSize').value = String(Math.round(element.style?.fontSize || 12));
-      $('#textColor').value = toHexColor(element.style?.color || '#111111');
-      $('#fillColor').value = toHexColor(element.style?.background || '#ffffff');
-    } else {
-      $('#fillColor').value = toHexColor(element.fill || '#ffffff');
-    }
+    const element = getElement()?.element;
+    if (element && element.type !== 'text') $('#fillColor').value = toHexColor(element.fill || '#ffffff');
   }
+
 
   function findSelectValue(select, value) {
     return [...select.options].find(option => option.value === value)?.value || '';
@@ -2271,7 +3023,7 @@
 
   function endPointerOperation() {
     window.removeEventListener('pointermove', onPointerMove);
-    if (pointerOperation && pageHasReflow(pointerOperation.page)) scheduleReflowCompose(pointerOperation.page);
+    if (pointerOperation && pdfDocument) scheduleFlowLayout();
     pointerOperation = null;
     scheduleSessionSave();
   }
@@ -2282,23 +3034,21 @@
     pushHistory();
     const { page, element } = result;
     const node = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"]`);
-    if (element.reflow) {
-      // O texto original volta e o conteúdo empurrado retorna ao lugar.
-      const before = groupPush(page, element.reflow);
-      element.reflow.pushed = 0;
-      shiftElementsBelow(page, element, groupPush(page, element.reflow) - before);
-      if (node) reflowObserver?.unobserve(node);
-    }
+    if (node && element.reflow) reflowObserver?.unobserve($('.element-body', node));
     page.elements = page.elements.filter(item => item.id !== element.id);
-    const restored = element.reflow ? element.reflow.items : element.sourceTextItem != null ? [element.sourceTextItem] : [];
-    restored.forEach(index => {
-      $(`#paper-${CSS.escape(page.id)} .text-layer span[data-item-index="${CSS.escape(String(index))}"]`)?.classList.remove('converted');
+    // O texto original volta para a página (e a paginação o recoloca no lugar).
+    const restored = new Set((element.reflow ? element.reflow.items : element.sourceTextItem != null ? [element.sourceTextItem] : []).map(String));
+    const paper = $(`#paper-${CSS.escape(page.id)}`);
+    [...(paper?._spans || []), ...$$('.text-layer span')].forEach(span => {
+      if ((span.dataset.srcPage || span.closest('.paper')?.dataset.pageId || page.id) === page.id && restored.has(span.dataset.itemIndex)) span.classList.remove('converted');
     });
     node?.remove();
-    if (element.reflow) composeReflowNow(page);
+    $$(`.tail-view[data-tail-of="${CSS.escape(element.id)}"]`).forEach(tail => tail.remove());
+    if (element.reflow) scheduleFlowLayout();
     clearSelection();
     scheduleSessionSave();
   }
+
 
   function duplicateSelectedElement() {
     const result = getElement();
@@ -2320,36 +3070,11 @@
     scheduleSessionSave();
   }
 
-  function changeElementZ(direction) {
-    const result = getElement();
-    if (!result) return;
-    pushHistory();
-    const { element } = result;
-    if (direction === 'front') element.z = state.nextZ++;
-    else element.z = Math.max(0, Math.min(...result.page.elements.map(item => item.z || 0)) - 1);
-    const node = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"]`);
-    if (node) node.style.zIndex = String(element.z);
-    scheduleSessionSave();
-  }
-
-  function updateSelectedGeometry() {
-    const result = getElement();
-    if (!result) return;
-    pushHistory();
-    const { page, element } = result;
-    element.x = clamp(Number($('#elementX').value || 0), 0, page.width - element.w);
-    element.y = clamp(Number($('#elementY').value || 0), 0, page.height - element.h);
-    element.w = clamp(Number($('#elementW').value || 12), 12, page.width - element.x);
-    if (!element.reflow) element.h = clamp(Number($('#elementH').value || 12), 12, page.height - element.y);
-    const node = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"]`);
-    if (node) applyElementGeometry(node, element);
-    positionFloatToolbar(node);
-    scheduleSessionSave();
-  }
-
   function applyFormatting(command, value) {
     const result = getElement();
-    if (result?.element.type === 'text') {
+    // Caixa de texto inserida: o estilo vale para a caixa inteira. Blocos do PDF e
+    // páginas A4 são texto rico: o estilo vale para a seleção (ou a palavra/parágrafo).
+    if (result?.element.type === 'text' && !result.element.reflow) {
       const { element } = result;
       const style = element.style ||= {};
       if (command === 'fontFamily') style.fontFamily = value;
@@ -2371,12 +3096,12 @@
       return;
     }
 
-    if (!activeFlowEditor || !activeFlowEditor.isConnected || state.mode !== 'edit') return;
+    if (!activeFlowEditor || !activeFlowEditor.isConnected) return;
     restoreSavedRange();
     activeFlowEditor.focus();
     if (command === 'bold' || command === 'italic' || command === 'underline') document.execCommand(command, false);
     else if (command === 'align') cycleFlowAlignment();
-    else if (command === 'fontFamily') document.execCommand('fontName', false, value.split(',')[0].replace(/["']/g, ''));
+    else if (command === 'fontFamily') { if (value) document.execCommand('fontName', false, value.split(',')[0].replace(/["']/g, '')); }
     else if (command === 'color') document.execCommand('foreColor', false, value);
     else if (command === 'background') document.execCommand('hiliteColor', false, value);
     else if (command === 'fontSize') applyExactFontSize(Number(value));
@@ -2485,6 +3210,7 @@
         standardFontDataUrl: 'vendor/standard_fonts/'
       });
       pdfDocument = await loadingTask.promise;
+      softBoundaryCache.clear();
 
       const newState = createEmptyState();
       newState.title = file.name.replace(/\.pdf$/i, '') || 'Documento PDF';
@@ -2630,23 +3356,6 @@
     scheduleSessionSave();
   }
 
-  function applyPageSettings() {
-    const page = getPage();
-    if (!page || page.type !== 'blank') {
-      showToast('Margens e espaçamento se aplicam apenas às páginas A4 criadas no editor.');
-      return;
-    }
-    pushHistory();
-    page.marginPreset = dom.marginPreset.value;
-    page.lineHeight = Number(dom.lineHeightSelect.value || 1.5);
-    const editor = $(`#paper-${CSS.escape(page.id)} .flow-editor`);
-    const guide = $(`#paper-${CSS.escape(page.id)} .margin-guide`);
-    applyBlankPageLayout(page, editor, guide);
-    checkBlankPageOverflow(page, editor, editor.closest('.paper'));
-    scheduleSessionSave();
-    showToast('Configuração da página aplicada.');
-  }
-
   async function ensureAllPdfPagesRendered() {
     const pdfPages = state.pages.filter(page => page.type === 'pdf');
     for (let i = 0; i < pdfPages.length; i++) {
@@ -2700,15 +3409,19 @@
       const jpegQuality = count <= 30 ? .92 : .86;
       const { jsPDF } = window.jspdf;
       let output = null;
+      // Páginas afetadas pela edição são recompostas na resolução da exportação.
+      updateProgress('Ajustando as páginas editadas…', 4);
+      await runFlowLayoutNow();
+      const pages = [...state.pages];
 
-      for (let i = 0; i < state.pages.length; i++) {
-        const page = state.pages[i];
+      for (let i = 0; i < pages.length; i++) {
+        const page = pages[i];
         const paper = $(`#paper-${CSS.escape(page.id)}`);
+        if (!paper) continue;
         const wasRendered = page.type !== 'pdf' || paper?.dataset.rendered === '1';
         const ratioBefore = paper?.dataset.pixelRatio;
-        if (page.type === 'pdf') await ensurePdfPageRendered(page.id);
-        if (page.type === 'continuation') await ensurePdfPageRendered(page.parentId);
-        updateProgress(`Convertendo página ${i + 1} de ${count}`, 8 + ((i + 1) / count) * 88);
+        if (page.type === 'pdf' && !flowTouched.has(page.id)) await ensurePdfPageRendered(page.id);
+        updateProgress(`Convertendo página ${i + 1} de ${pages.length}`, 8 + ((i + 1) / pages.length) * 88);
         const canvas = await window.html2canvas(paper, {
           scale: renderScale,
           backgroundColor: '#ffffff',
@@ -2728,7 +3441,7 @@
         canvas.height = 1;
         // Páginas redesenhadas em alta resolução só para a exportação são liberadas; as próximas da tela voltam a ser desenhadas depois.
         const ratioChanged = paper?.dataset.pixelRatio !== ratioBefore;
-        if (page.type === 'pdf' && (!wasRendered || ratioChanged) && page.id !== previousPage && !continuationOf(page)) releasePdfPageRender(page.id);
+        if (page.type === 'pdf' && (!wasRendered || ratioChanged) && page.id !== previousPage && !flowTouched.has(page.id)) releasePdfPageRender(page.id);
         await nextFrame();
       }
 
@@ -2755,17 +3468,19 @@
     try {
       isExporting = true;
       const pagesMarkup = [];
-      const count = state.pages.length;
+      await runFlowLayoutNow();
+      const pages = [...state.pages];
+      const count = pages.length;
 
       for (let i = 0; i < count; i++) {
-        const page = state.pages[i];
+        const page = pages[i];
         const paper = $(`#paper-${CSS.escape(page.id)}`);
+        if (!paper) continue;
         const wasRendered = page.type !== 'pdf' || paper?.dataset.rendered === '1';
-        if (page.type === 'pdf') await ensurePdfPageRendered(page.id);
-        if (page.type === 'continuation') await ensurePdfPageRendered(page.parentId);
+        if (page.type === 'pdf' && !flowTouched.has(page.id)) await ensurePdfPageRendered(page.id);
         updateProgress(`Empacotando página ${i + 1} de ${count}`, 10 + ((i + 1) / count) * 82);
         pagesMarkup.push(buildSnapshotPageHtml(page, i));
-        if (page.type === 'pdf' && !wasRendered && page.id !== state.currentPageId && !continuationOf(page)) releasePdfPageRender(page.id);
+        if (page.type === 'pdf' && !wasRendered && page.id !== state.currentPageId && !flowTouched.has(page.id)) releasePdfPageRender(page.id);
         await nextFrame();
       }
 
@@ -2851,13 +3566,22 @@
     ['DejaVu Sans', 400, 'normal', 'DejaVuSans'], ['DejaVu Sans', 700, 'normal', 'DejaVuSans-Bold'],
     ['DejaVu Sans', 400, 'italic', 'DejaVuSans-Oblique'], ['DejaVu Sans', 700, 'italic', 'DejaVuSans-BoldOblique'],
     ['DejaVu Serif', 400, 'normal', 'DejaVuSerif'], ['DejaVu Serif', 700, 'normal', 'DejaVuSerif-Bold'],
-    ['DejaVu Serif', 400, 'italic', 'DejaVuSerif-Italic'], ['DejaVu Serif', 700, 'italic', 'DejaVuSerif-BoldItalic']
+    ['DejaVu Serif', 400, 'italic', 'DejaVuSerif-Italic'], ['DejaVu Serif', 700, 'italic', 'DejaVuSerif-BoldItalic'],
+    ['Noto Serif', 400, 'normal', 'noto-serif-latin-400-normal'], ['Noto Serif', 700, 'normal', 'noto-serif-latin-700-normal'],
+    ['Noto Serif', 400, 'italic', 'noto-serif-latin-400-italic'], ['Noto Serif', 700, 'italic', 'noto-serif-latin-700-italic'],
+    ['Noto Serif Display', 400, 'normal', 'noto-serif-display-latin-400-normal'], ['Noto Serif Display', 600, 'normal', 'noto-serif-display-latin-600-normal'],
+    ['Noto Serif Display', 400, 'italic', 'noto-serif-display-latin-400-italic'],
+    ['Inter', 400, 'normal', 'inter-latin-400-normal'], ['Inter', 500, 'normal', 'inter-latin-500-normal'],
+    ['Inter', 600, 'normal', 'inter-latin-600-normal'], ['Inter', 700, 'normal', 'inter-latin-700-normal'],
+    ['Inter', 400, 'italic', 'inter-latin-400-italic']
   ];
 
   // O HTML exportado é um arquivo único: embute as fontes incluídas que os textos usam.
   async function snapshotFontCss() {
     const used = JSON.stringify(state.pages.map(page => (page.elements || []).filter(element => element.type === 'text')));
-    const faces = await Promise.all(BUNDLED_FONTS.filter(([family]) => used.includes(family)).map(async ([family, weight, style, file]) => {
+    // Nomes de fonte aparecem com aspas simples, duplas, escapadas ou &quot;: normaliza antes de procurar.
+    const names = used.replace(/&quot;|\\"|'/g, '"');
+    const faces = await Promise.all(BUNDLED_FONTS.filter(([family]) => names.includes(`"${family}"`)).map(async ([family, weight, style, file]) => {
       try {
         const response = await fetch(`vendor/fonts/${file}.woff2`);
         if (!response.ok) return '';
@@ -2909,11 +3633,7 @@
     try {
       const project = JSON.parse(await file.text());
       if (!project?.state?.pages || project.projectVersion !== 1) throw new Error('Projeto inválido.');
-      state = project.state;
-      state.pages.forEach(page => {
-        page.elements ||= [];
-        page.thumb = null;
-      });
+      state = normalizeLoadedState(project.state);
       pdfBuffer = project.pdfBase64 ? base64ToArrayBuffer(project.pdfBase64) : null;
       if (pdfBuffer) {
         updateProgress('Reabrindo PDF original…', 45);
@@ -2922,6 +3642,7 @@
           cMapUrl: 'vendor/cmaps/', cMapPacked: true,
           standardFontDataUrl: 'vendor/standard_fonts/'
         }).promise;
+        softBoundaryCache.clear();
       } else pdfDocument = null;
       updateProgress('Montando editor…', 75);
       renderDocument({ scrollToCurrent: false });
@@ -3001,11 +3722,7 @@
     try {
       const saved = await getSavedSession();
       if (!saved?.state?.pages?.length) throw new Error('Nenhuma sessão válida.');
-      state = saved.state;
-      state.pages.forEach(page => {
-        page.elements ||= [];
-        page.thumb = null;
-      });
+      state = normalizeLoadedState(saved.state);
       pdfBuffer = saved.pdfBlob ? await saved.pdfBlob.arrayBuffer() : null;
       if (pdfBuffer) {
         updateProgress('Reabrindo PDF…', 45);
@@ -3014,6 +3731,7 @@
           cMapUrl: 'vendor/cmaps/', cMapPacked: true,
           standardFontDataUrl: 'vendor/standard_fonts/'
         }).promise;
+        softBoundaryCache.clear();
       } else pdfDocument = null;
       renderDocument({ scrollToCurrent: false });
       if (getPage()?.type === 'pdf') await ensurePdfPageRendered(state.currentPageId);
@@ -3044,27 +3762,72 @@
     dom.restoreSessionBox.classList.toggle('hidden', !saved?.state?.pages?.length);
   }
 
+  // Seleção feita no texto da página (fora das caixas editáveis).
+  function pageTextSelection() {
+    const selection = window.getSelection();
+    if (!selection?.rangeCount || selection.isCollapsed) return null;
+    const range = selection.getRangeAt(0);
+    const container = range.commonAncestorContainer.nodeType === Node.TEXT_NODE ? range.commonAncestorContainer.parentElement : range.commonAncestorContainer;
+    if (!dom.pagesHost.contains(container) || container.closest?.('[contenteditable="true"]')) return null;
+    return range;
+  }
+
+  let selectionEditBusy = false;
+  let selectionEditQueue = '';
+  async function runSelectionEdit(range, insert) {
+    selectionEditBusy = true;
+    selectionEditQueue = '';
+    try {
+      const handled = await editPageSelection(range.cloneRange(), insert);
+      if (handled && selectionEditQueue) document.execCommand('insertText', false, selectionEditQueue);
+    } catch (error) {
+      console.error(error);
+      showToast('Não foi possível editar esse trecho.');
+    } finally {
+      selectionEditBusy = false;
+      selectionEditQueue = '';
+    }
+  }
+
+  function closeMenus(except) {
+    $$('.menu, .help-popover').forEach(menu => { if (menu !== except) menu.classList.add('hidden'); });
+  }
+
+  function toggleMenu(menu) {
+    const open = menu.classList.contains('hidden');
+    closeMenus();
+    menu.classList.toggle('hidden', !open);
+  }
+
   function bindEvents() {
-    $('#openPdfBtn').addEventListener('click', () => dom.pdfFileInput.click());
-    $('#emptyOpenPdfBtn').addEventListener('click', () => dom.pdfFileInput.click());
+    const openPdf = () => { closeMenus(); dom.pdfFileInput.click(); };
+    $('#openPdfBtn').addEventListener('click', openPdf);
+    $('#emptyOpenPdfBtn').addEventListener('click', openPdf);
     dom.pdfFileInput.addEventListener('change', event => openPdfFile(event.target.files?.[0]));
 
-    $('#newDocumentBtn').addEventListener('click', showNewDocumentDialog);
-    $('#emptyNewDocumentBtn').addEventListener('click', showNewDocumentDialog);
+    const newDocument = () => { closeMenus(); showNewDocumentDialog(); };
+    $('#newDocumentBtn').addEventListener('click', newDocument);
+    $('#emptyNewDocumentBtn').addEventListener('click', newDocument);
     $('#newDocumentForm').addEventListener('submit', event => {
       if (event.submitter?.value === 'cancel') return;
       event.preventDefault();
       createNewDocumentFromDialog();
     });
 
-    $('#openProjectBtn').addEventListener('click', () => dom.projectFileInput.click());
+    $('#openProjectBtn').addEventListener('click', () => { closeMenus(); dom.projectFileInput.click(); });
     dom.projectFileInput.addEventListener('change', event => openProjectFile(event.target.files?.[0]));
-    $('#saveProjectBtn').addEventListener('click', saveProjectFile);
-    $('#exportPdfBtn').addEventListener('click', exportPdf);
-    $('#exportHtmlBtn').addEventListener('click', exportHtml);
+    $('#saveProjectBtn').addEventListener('click', () => { closeMenus(); saveProjectFile(); });
+    $('#exportPdfBtn').addEventListener('click', () => { closeMenus(); exportPdf(); });
+    $('#exportHtmlBtn').addEventListener('click', () => { closeMenus(); exportHtml(); });
 
-    $('#readModeBtn').addEventListener('click', () => setMode('read'));
-    $('#editModeBtn').addEventListener('click', () => setMode('edit'));
+    $('#openMenuBtn').addEventListener('click', event => { event.stopPropagation(); toggleMenu($('#openMenu')); });
+    $('#downloadMenuBtn').addEventListener('click', event => { event.stopPropagation(); toggleMenu($('#downloadMenu')); });
+    $('#helpBtn').addEventListener('click', event => { event.stopPropagation(); toggleMenu($('#helpPopover')); });
+    document.addEventListener('click', event => {
+      if (!event.target.closest?.('.menu, .help-popover, .menu-wrap, #helpBtn')) closeMenus();
+    });
+
+    $('#undoBtn').addEventListener('click', undoLastAction);
     $('#zoomOutBtn').addEventListener('click', () => setZoom(state.zoom - .1));
     $('#zoomInBtn').addEventListener('click', () => setZoom(state.zoom + .1));
 
@@ -3073,7 +3836,6 @@
     $('#deletePageBtn').addEventListener('click', deleteCurrentPage);
     $('#movePageUpBtn').addEventListener('click', () => moveCurrentPage(-1));
     $('#movePageDownBtn').addEventListener('click', () => moveCurrentPage(1));
-    $('#applyPageSettingsBtn').addEventListener('click', applyPageSettings);
 
     $('#addTextBtn').addEventListener('click', () => addTextElement());
     $('#addWhiteoutBtn').addEventListener('click', addWhiteoutElement);
@@ -3089,55 +3851,105 @@
       imageInsertTargetPageId = null;
     });
 
-    $('#deleteElementBtn').addEventListener('click', deleteSelectedElement);
-    $('#duplicateElementBtn').addEventListener('click', duplicateSelectedElement);
-    $('#bringFrontBtn').addEventListener('click', () => changeElementZ('front'));
-    $('#sendBackBtn').addEventListener('click', () => changeElementZ('back'));
-    ['elementX', 'elementY', 'elementW', 'elementH'].forEach(id => $(`#${id}`).addEventListener('change', updateSelectedGeometry));
-    $('#elementOpacity').addEventListener('input', event => {
-      const result = getElement();
-      if (!result) return;
-      result.element.opacity = Number(event.target.value);
-      const node = $(`.editor-element[data-element-id="${CSS.escape(result.element.id)}"]`);
-      if (node) node.style.opacity = event.target.value;
-      scheduleSessionSave();
+    // Barra de formatação (não tira o foco do texto ao clicar nos botões).
+    dom.formatBar.addEventListener('mousedown', event => {
+      if (event.target.closest('button, .color-btn')) event.preventDefault();
     });
-
     $('#fontFamily').addEventListener('change', event => applyFormatting('fontFamily', event.target.value));
     $('#fontSize').addEventListener('change', event => applyFormatting('fontSize', event.target.value));
-    $('#boldBtn').addEventListener('mousedown', event => event.preventDefault());
-    $('#italicBtn').addEventListener('mousedown', event => event.preventDefault());
-    $('#underlineBtn').addEventListener('mousedown', event => event.preventDefault());
-    $('#alignBtn').addEventListener('mousedown', event => event.preventDefault());
     $('#boldBtn').addEventListener('click', () => applyFormatting('bold'));
     $('#italicBtn').addEventListener('click', () => applyFormatting('italic'));
     $('#underlineBtn').addEventListener('click', () => applyFormatting('underline'));
     $('#alignBtn').addEventListener('click', () => applyFormatting('align'));
     $('#textColor').addEventListener('input', event => applyFormatting('color', event.target.value));
-    $('#fillColor').addEventListener('input', event => applyFillColor(event.target.value));
-
-    $('#floatAddText').addEventListener('click', () => addTextElement());
-    $('#floatAddImage').addEventListener('click', () => {
-      imageInsertTargetPageId = state.currentPageId;
-      dom.imageFileInput.click();
+    $('#formatActionBtn').addEventListener('click', () => {
+      const element = getElement()?.element;
+      if (!element) return;
+      deleteSelectedElement();
+      showToast(element.reflow ? 'O bloco voltou ao texto original do PDF.' : 'Caixa de texto removida.');
     });
+
+    $('#fillColor').addEventListener('input', event => applyFillColor(event.target.value));
     $('#floatDuplicate').addEventListener('click', duplicateSelectedElement);
     $('#floatDelete').addEventListener('click', deleteSelectedElement);
 
     $('#restoreSessionBtn').addEventListener('click', restoreSavedSession);
     $('#discardSessionBtn').addEventListener('click', clearSavedSession);
 
+    // Clique no texto da página: vira editável com o cursor ali. Arrastar seleciona.
+    dom.pagesHost.addEventListener('pointerup', event => {
+      if (event.button !== 0 || pointerOperation) return;
+      const span = event.target.closest?.('.text-layer span');
+      if (!span || span.classList.contains('converted')) return;
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed && selection.toString().trim()) return;
+      editTextAtPoint(span, event).catch(error => {
+        console.error(error);
+        showToast('Não foi possível editar esse texto.');
+      });
+    });
+    let hoverFrame = 0;
+    dom.pagesHost.addEventListener('pointerover', event => {
+      cancelAnimationFrame(hoverFrame);
+      const span = event.target.closest?.('.text-layer span');
+      hoverFrame = requestAnimationFrame(() => (span && !event.buttons ? showHoverBox(span) : hideHoverBox()));
+    });
+    dom.pagesHost.addEventListener('pointerleave', hideHoverBox);
+
     document.addEventListener('selectionchange', () => {
       saveSelectionRange();
-      requestAnimationFrame(handOffCaret);
+      requestAnimationFrame(() => {
+        handOffCaret();
+        positionFormatBar();
+        syncFormatBarFromSelection();
+      });
     });
+    document.addEventListener('focusin', event => {
+      const body = event.target.closest?.('.element-body, .flow-editor');
+      if (body && body.isContentEditable && body.classList.contains('element-body')) showFormatBar(body);
+      else if (body?.classList.contains('flow-editor')) showFormatBar(body);
+    });
+    document.addEventListener('focusout', event => {
+      const next = event.relatedTarget;
+      if (next && (dom.formatBar.contains(next) || next.closest?.('.element-body, .flow-editor'))) return;
+      setTimeout(() => {
+        const active = document.activeElement;
+        if (!active?.closest?.('.element-body, .flow-editor, #formatBar')) hideFormatBar();
+      }, 0);
+    });
+
+    document.addEventListener('paste', event => {
+      const range = pageTextSelection();
+      if (!range) return;
+      const text = event.clipboardData?.getData('text/plain');
+      if (!text) return;
+      event.preventDefault();
+      runSelectionEdit(range, text.replace(/\r\n?/g, '\n'));
+    });
+
     document.addEventListener('keydown', event => {
       const modifier = event.ctrlKey || event.metaKey;
       const inEditableField = Boolean(event.target.closest?.('[contenteditable="true"], input, textarea, select'));
+      // Texto selecionado na página + tecla: apaga ou substitui dentro do bloco.
+      if (!inEditableField && !modifier && !event.altKey) {
+        const typed = event.key.length === 1;
+        const editing = typed || event.key === 'Backspace' || event.key === 'Delete' || event.key === 'Enter';
+        if (selectionEditBusy && editing) {
+          event.preventDefault();
+          if (typed) selectionEditQueue += event.key;
+          return;
+        }
+        const range = editing ? pageTextSelection() : null;
+        if (range) {
+          event.preventDefault();
+          runSelectionEdit(range, typed ? event.key : event.key === 'Enter' ? '\n' : '');
+          return;
+        }
+      }
       if (modifier && event.key.toLowerCase() === 's') {
         event.preventDefault();
         saveSessionNow();
-        showToast('Sessão salva no navegador.');
+        showToast('Salvo neste navegador.');
       }
       if (modifier && event.key.toLowerCase() === 'z' && !inEditableField) {
         event.preventDefault();
@@ -3156,6 +3968,7 @@
         deleteSelectedElement();
       }
       if (event.key === 'Escape') {
+        closeMenus();
         if (document.activeElement?.closest?.('[contenteditable="true"], input, textarea')) document.activeElement.blur();
         clearSelection();
       }
@@ -3201,15 +4014,15 @@
       }
     });
 
-    dom.workspace.addEventListener('scroll', () => {
+    const reposition = () => {
       const node = selectedElementId ? $(`.editor-element[data-element-id="${CSS.escape(selectedElementId)}"]`) : null;
-      if (node) positionFloatToolbar(node);
-    }, { passive: true });
-    window.addEventListener('resize', () => {
-      const node = selectedElementId ? $(`.editor-element[data-element-id="${CSS.escape(selectedElementId)}"]`) : null;
-      if (node) positionFloatToolbar(node);
-    });
+      if (node && !dom.pageFloatToolbar.classList.contains('hidden')) positionFloatToolbar(node);
+      positionFormatBar();
+    };
+    dom.workspace.addEventListener('scroll', reposition, { passive: true });
+    window.addEventListener('resize', reposition);
   }
+
 
   async function init() {
     bindEvents();

@@ -1,24 +1,16 @@
 # Natural PDF Studio
 
-Editor web estático para trabalhar com **um documento por vez**.
+Editor de PDF que roda inteiro no navegador, pensado para ser o mais simples possível: **clique no texto e edite**, como num editor de texto.
 
-Ele permite:
+## Como usar
 
-- abrir um PDF para leitura;
-- selecionar e copiar o texto renderizado;
-- dar duplo clique em um trecho de texto e criar uma substituição editável sobre ele;
-- inserir caixas de texto, imagens, coberturas brancas e realces;
-- arrastar, redimensionar, duplicar e organizar os elementos;
-- excluir, duplicar e reordenar páginas;
-- acrescentar páginas A4 a um PDF existente;
-- criar um documento A4 do zero;
-- escolher margens normais, compactas, amplas ou no padrão ABNT;
-- escolher espaçamento 1,15, 1,5 ou 2,0;
-- desfazer ações estruturais com Ctrl+Z;
-- arrastar um PDF, uma imagem ou um projeto direto para a janela;
-- ajustar o zoom com Ctrl + rolagem do mouse ou Ctrl + "+" / "-";
-- salvar o projeto completo para continuar depois;
-- exportar o resultado em PDF ou HTML autônomo.
+1. **Abra um PDF**: arraste o arquivo para a janela ou use *Abrir → PDF*.
+2. **Clique em qualquer texto** para editar ali mesmo. O bloco inteiro (os parágrafos seguidos da mesma coluna) vira editável com a mesma fonte, tamanho, cor e espaçamento; o cursor fica onde você clicou.
+3. **Selecione e digite por cima**, ou aperte *Delete* para apagar. A seleção pode atravessar vários parágrafos.
+4. Enquanto edita, aparece uma barra de formatação (fonte, tamanho, negrito, itálico, sublinhado, cor e alinhamento) e o botão **Restaurar original**, que desfaz as edições daquele bloco.
+5. **Baixar → PDF** gera o arquivo final. Também dá para baixar uma página HTML ou o projeto editável (.json).
+
+Outros recursos: inserir caixas de texto, imagens, áreas de cobertura e realces; reorganizar, duplicar e excluir páginas; criar um documento A4 em branco; desfazer com Ctrl+Z; zoom com Ctrl + rolagem. A sessão fica salva no navegador.
 
 ## Como abrir no Windows
 
@@ -61,22 +53,25 @@ Todos os caminhos do projeto são relativos, então ele funciona tanto em `usuar
 
 ## Funcionamento da edição de PDFs existentes
 
-Um PDF não funciona internamente como um documento Word. O texto pode estar fragmentado em centenas de comandos gráficos, fontes incorporadas ou imagens digitalizadas.
+Um PDF não funciona internamente como um documento Word: o texto pode estar fragmentado em centenas de pedaços posicionados, com fontes incorporadas. Por isso, o editor usa uma abordagem visual, parecida com a dos editores de PDF comerciais (Acrobat, Sejda, PDF Expert), e soma a ela a paginação de um editor de texto:
 
-Por isso, este editor usa uma abordagem visual:
+1. o PDF é desenhado como imagem de fundo e o texto extraído forma uma camada selecionável por cima;
+2. ao clicar num texto, o editor reconstrói o **bloco**: agrupa os pedaços em linhas, as linhas em parágrafos (pela medida real das palavras, pela pontuação e pelo espaçamento) e os parágrafos seguidos da mesma coluna num só bloco editável, com negrito, itálico, recuos e cores de cada parágrafo;
+3. o texto original do bloco sai da imagem (a área apagada acompanha a tinta real, com acentos e descendentes) e a caixa editável ocupa exatamente o lugar dele;
+4. ao editar, as linhas quebram sozinhas e o resto da página desce ou sobe junto.
 
-1. o PDF original é renderizado como base da página;
-2. o texto extraído forma uma camada selecionável;
-3. ao dar duplo clique em um trecho, o editor identifica o **parágrafo inteiro** (linhas com o mesmo alinhamento e espaçamento, inclusive dentro de células de tabela) e o transforma numa caixa editável com a mesma largura de coluna, fonte, tamanho, cor, negrito/itálico, recuo e justificação;
-4. o texto original do parágrafo é apagado da imagem da página e substituído pela caixa;
-5. ao editar, o texto quebra as linhas sozinho. Se o parágrafo crescer, **tudo o que vem abaixo dele desce junto**: parágrafos, tabelas (a linha da tabela cresce e as bordas acompanham) e elementos inseridos. Se ele diminuir, o conteúdo sobe de volta até a posição original.
+### Paginação
 
-Detalhes do ajuste de linhas:
+- O que passar do fim da folha **desce para o topo da página seguinte**, aproveitando o espaço livre dela; o conteúdo daquela página desce também, e assim por diante até uma página com espaço sobrando.
+- Ao apagar texto, as linhas da página seguinte **sobem** para preencher o espaço.
+- **Cabeçalhos e rodapés** (texto dentro das margens, como o número da página) ficam fixos em cada página.
+- Um título não fica sozinho no fim de uma página: vai junto com o texto que ele abre.
+- Se a página seguinte começa uma **seção nova** (um título grande no topo), o texto não invade a seção: entra uma página nova entre as duas, com o mesmo cabeçalho e rodapé (sem o número de página).
+- Dentro de uma **tabela**, a célula editada usa a largura entre as bordas, ocupa primeiro o espaço livre da linha e depois empurra as linhas de baixo, com as bordas acompanhando.
 
-- dentro de uma tabela, o parágrafo usa primeiro o espaço livre que já existe na célula antes de empurrar a tabela;
-- em páginas com colunas lado a lado, só a coluna editada desce;
-- se o conteúdo passar da margem inferior, a página mantém o tamanho original e o excesso vai para uma **página de continuação** inserida logo depois. O parágrafo que atravessa o fim da folha é dividido entre as duas páginas e continua editável nos dois lados (o cursor passa de uma para a outra ao digitar); títulos não ficam sozinhos no fim da página; cabeçalhos e rodapés da página original ficam no lugar. A continuação some sozinha quando o excesso deixa de existir, acompanha a página de origem ao mover páginas e entra nas exportações;
-- PDFs feitos com as fontes DejaVu usam as cópias incluídas em `vendor/fonts`; para outras fontes, o editor usa a fonte equivalente do sistema e ajusta o espaçamento para manter as mesmas quebras de linha.
+### Fontes
+
+Para o texto editado sair igual ao original em qualquer computador, o editor inclui cópias de Noto Serif, Noto Serif Display, Inter e DejaVu Sans/Serif (`vendor/fonts`, licenças em `vendor/licenses`), que só são baixadas quando usadas. Para outras fontes, usa a equivalente do sistema e ajusta o espaçamento entre letras para manter as mesmas quebras de linha.
 
 Essa abordagem preserva o visual do PDF e funciona inclusive quando a estrutura interna do arquivo é irregular. Ela não reescreve os objetos internos do PDF original.
 
@@ -140,7 +135,7 @@ natural_pdf_editor/
     ├── jszip.min.js
     ├── cmaps/
     ├── standard_fonts/
-    ├── fonts/          (DejaVu Sans/Serif em WOFF2, para casar com PDFs que usam essas fontes)
+    ├── fonts/          (Noto Serif, Noto Serif Display, Inter e DejaVu em WOFF2)
     └── licenses/
 ```
 
@@ -160,3 +155,5 @@ As licenças estão na pasta `vendor/licenses`.
 - A edição de texto existente é uma substituição visual, não uma alteração semântica do objeto textual original.
 - PDFs com muitas páginas podem levar alguns minutos para exportar.
 - O PDF exportado diretamente é rasterizado. O HTML mantém texto pesquisável nas páginas A4 e uma camada textual invisível nas páginas importadas.
+- Números de página impressos no PDF não são renumerados quando uma página nova é inserida antes de uma seção.
+- Rótulos com letras espaçadas e textos dentro de desenhos ficam como imagem; cabeçalho e rodapé não são editáveis como texto.

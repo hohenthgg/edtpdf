@@ -119,6 +119,7 @@
 
     <div id="pageFloatToolbar" class="page-float-toolbar hidden">
       <label class="color-btn" title="Cor"><span>●</span><input id="fillColor" type="color" value="#ffffff"></label>
+      <button id="floatRotate" title="Girar 90°">↻ Girar</button>
       <button id="floatDuplicate">Duplicar</button>
       <button id="floatDelete" class="danger">Excluir</button>
     </div>
@@ -128,6 +129,8 @@
       <p><b>Editar texto do PDF:</b> clique no texto. O bloco inteiro vira editável, com a mesma fonte.</p>
       <p><b>Substituir ou apagar:</b> selecione com o mouse e digite por cima, ou aperte Delete.</p>
       <p><b>Páginas:</b> se o texto crescer, as linhas passam para a página seguinte; se diminuir, sobem de volta. Cabeçalho e rodapé ficam no lugar.</p>
+      <p><b>Imagens e desenhos:</b> clique numa figura do PDF para soltá-la; depois arraste, redimensione ou gire (alça redonda ou botão Girar).</p>
+      <p><b>Baixar PDF:</b> o arquivo sai com texto de verdade, selecionável e pesquisável.</p>
       <p><b>Atalhos:</b> <kbd>Ctrl</kbd>+<kbd>Z</kbd> desfaz · <kbd>Ctrl</kbd>+<kbd>S</kbd> salva no navegador · <kbd>Ctrl</kbd>+rolagem dá zoom · <kbd>Esc</kbd> sai da edição.</p>
       <p class="muted">Nada é enviado para servidores: o PDF fica no seu computador.</p>
     </div>
@@ -204,6 +207,9 @@
   <script src="vendor/html2canvas.min.js"></script>
   <script src="vendor/jspdf.umd.min.js"></script>
   <script src="vendor/jszip.min.js"></script>
+  <script src="vendor/pdf-lib.min.js"></script>
+  <script src="vendor/fontkit.umd.min.js"></script>
+  <script src="pdf-vector.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

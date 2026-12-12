@@ -307,6 +307,11 @@ body.export-mode .margin-guide { display: none; }
 .editor-element.selected .drag-handle, .editor-element.selected .resize-handle { display: grid; }
 .drag-handle { left: -18px; top: -1px; width: 15px; height: 20px; place-items: center; border-radius: 5px 0 0 5px; cursor: move; font-size: 10px; }
 .resize-handle { right: -6px; bottom: -6px; width: 12px; height: 12px; border: 2px solid #fff; border-radius: 50%; cursor: nwse-resize; }
+.rotate-handle { display: none; position: absolute; z-index: 5; left: 50%; top: -30px; width: 20px; height: 20px; margin-left: -10px; place-items: center; border: 2px solid #fff; border-radius: 50%; background: var(--accent); color: #fff; font-size: 12px; line-height: 1; cursor: grab; user-select: none; touch-action: none; box-shadow: 0 1px 4px rgba(0, 0, 0, .2); }
+.rotate-handle::after { content: ""; position: absolute; left: 50%; top: 18px; width: 1.5px; height: 10px; margin-left: -.75px; background: var(--accent); }
+.editor-element.selected .rotate-handle { display: grid; }
+.editor-element.flow .rotate-handle, .editor-element.tail-view .rotate-handle { display: none !important; }
+.hover-box.figure { border-style: dashed; cursor: pointer; }
 
 /* ── Barras flutuantes ──────────────────────────────────────── */
 .format-bar, .page-float-toolbar {
@@ -419,7 +424,7 @@ body.export-mode .margin-guide { display: none; }
 .drop-hint-card { padding: 22px 30px; border: 2px dashed var(--accent); border-radius: 16px; background: var(--panel); font-size: 15px; font-weight: 600; box-shadow: var(--shadow-2); }
 
 body.export-mode .editor-element.selected { outline: none; }
-body.export-mode .drag-handle, body.export-mode .resize-handle, body.export-mode .page-number-tag, body.export-mode .hover-box { display: none !important; }
+body.export-mode .drag-handle, body.export-mode .resize-handle, body.export-mode .rotate-handle, body.export-mode .page-number-tag, body.export-mode .hover-box { display: none !important; }
 
 .overflow-warning::after {
   content: "O conteúdo ultrapassou a área útil da página";

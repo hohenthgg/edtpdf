@@ -691,7 +691,7 @@
   }
 
   function pageHasReflow(page) {
-    return (page.elements || []).some(element => element.reflow);
+    return (page.elements || []).some(element => element.reflow) || Boolean(page.covers?.length);
   }
 
   function getTextModel(page) {
@@ -1340,6 +1340,14 @@
         return { cut: y, x0: 0, x1: page.width, free: Math.max(0, y - para.bottom - 1) };
       }
     }
+    // Tabela: a linha da tabela inteira cresce (corte de largura total numa faixa
+    // sem texto, logo acima da borda), mesmo que isso afaste linhas de outra coluna.
+    // Empurrar só a coluna desalinharia tudo o que vem abaixo dela na página.
+    for (let y = yStart + 0.5; y <= yEnd; y += 0.5) {
+      if (outside(y, others) && homogeneous(y, 0, page.width)) {
+        return { cut: y, x0: 0, x1: page.width, free: Math.max(0, y - para.bottom - 1) };
+      }
+    }
     const x0 = Math.max(0, colLeft - 0.6 * fs);
     const x1 = Math.min(page.width, colRight + 0.6 * fs);
     for (let y = yStart + 0.5; y <= yEnd; y += 0.5) {
@@ -1476,7 +1484,9 @@
     const W = source.width;
     const flows = (page.elements || []).filter(element => element.reflow);
     const ops = buildReflowOps(page);
-    const boxes = flows.flatMap(element => (element.reflow.paras || [element.reflow]).map(para => para.box));
+    const covers = page.covers || [];
+    const boxes = [...flows.flatMap(element => (element.reflow.paras || [element.reflow]).map(para => para.box)), ...covers.map(cover => cover.box)];
+    const covered = (x, y) => covers.some(cover => x >= cover.box.x && x <= cover.box.x + cover.box.w && y >= cover.box.y && y <= cover.box.y + cover.box.h);
     const insideBox = (y, x0, x1) => boxes.some(box => y >= box.y - 1 && y <= box.y + box.h + 1 && x0 >= box.x - 2 && x1 <= box.x + box.w + 2);
     let lastRaster = geo.contentTop;
     for (let y = Math.floor(geo.footerTop) - 1; y > geo.headerBottom; y--) {
@@ -1501,12 +1511,13 @@
         fixedSpans.push(span);
         return;
       }
+      if (covered(Number(span.dataset.baseLeft) + 1, Number(span.dataset.baseline) - 1)) return;
       const y = top + reflowOffsetAt(ops, Number(span.dataset.baseLeft), Number(span.dataset.baseline));
       items.push({ kind: 'span', span, page, y, h: Number(span.dataset.fontSize) || 10 });
     });
     const converted = new Set(flows.flatMap(element => element.reflow.items));
     const lines = (model?.segments || [])
-      .filter(seg => !geo.fixed.has(seg) && !seg.items.some(item => converted.has(item.index)))
+      .filter(seg => !geo.fixed.has(seg) && !seg.items.some(item => converted.has(item.index)) && !covered(seg.left + 1, seg.baseline - 1))
       .map(seg => {
         const offset = reflowOffsetAt(ops, seg.left, seg.baseline);
         return { top: seg.top + offset, bottom: seg.bottom + offset, seg };
@@ -1526,12 +1537,32 @@
       ctx.fillStyle = element.reflow.bg || scan.bgHex;
       ctx.fillRect(Math.floor((para.box.x - 1) * ratio), Math.floor(para.box.y * ratio), Math.ceil((para.box.w + 2) * ratio), Math.ceil(para.box.h * ratio));
     }));
+    // Figuras que viraram imagem móvel saem do lugar original.
+    covers.forEach(cover => {
+      ctx.fillStyle = cover.bg || scan.bgHex;
+      ctx.fillRect(Math.floor(cover.box.x * ratio), Math.floor(cover.box.y * ratio), Math.ceil(cover.box.w * ratio), Math.ceil(cover.box.h * ratio));
+    });
     // Cabeçalho e rodapé não andam: cada página desenha os seus no lugar original.
     ctx.fillStyle = scan.bgHex;
     ctx.fillRect(0, 0, W, Math.ceil(geo.headerBottom * ratio));
     ctx.fillRect(0, Math.floor(geo.footerTop * ratio), W, Math.ceil((geo.base - geo.footerTop) * ratio) + 2);
     applyOpsToCanvas(canvas, ops, ratio, scan.bgHex);
-    return { page, paper, source, scan, geo, model, ratio, ops, canvas, top: geo.contentTop, bottom, origBottom: geo.lastContent, items, lines, fixedSpans };
+    // A mesma composição em forma de lista (para a exportação vetorial).
+    let paint = [
+      paintFill(0, 0, page.width, height, scan.bgHex),
+      { k: 'src', n: page.sourcePageNumber, sx: 0, sy: 0, sw: page.width, sh: geo.base, x: 0, y: 0, w: page.width, h: geo.base }
+    ];
+    flows.forEach(element => (element.reflow.paras || [element.reflow]).forEach(para => {
+      paint.push(paintFill(para.box.x - 1, para.box.y, para.box.w + 2, para.box.h, element.reflow.bg || scan.bgHex));
+    }));
+    covers.forEach(cover => paint.push(paintFill(cover.box.x, cover.box.y, cover.box.w, cover.box.h, cover.bg || scan.bgHex)));
+    paint.push(paintFill(0, 0, page.width, geo.headerBottom, scan.bgHex));
+    paint.push(paintFill(0, geo.footerTop, page.width, geo.base - geo.footerTop + 2 / ratio, scan.bgHex));
+    paint = paintOps(paint, ops, height, scan.bgHex);
+    // O corpo começa no primeiro conteúdo: um bloco que começa um pouco acima da
+    // margem detectada não pode ser cortado (viraria duas vistas do mesmo texto).
+    const top = Math.min(geo.contentTop, ...items.filter(item => item.kind !== 'span' && item.y >= geo.headerBottom - 1).map(item => item.y));
+    return { page, paper, source, scan, geo, model, ratio, ops, canvas, paint, top, bottom, origBottom: geo.lastContent, items, lines, fixedSpans };
   }
 
   function applyOpsToCanvas(canvas, ops, ratio, bgHex) {
@@ -1568,6 +1599,72 @@
         ctx.fillRect(sx, total + dy, sw, -dy);
       }
     });
+  }
+
+  /* Lista de pintura: a mesma composição das telas, descrita como pedaços da
+   * página original (k: 'src', recortados e deslocados) e áreas de cor
+   * (k: 'fill'), em coordenadas da página (px CSS). A exportação vetorial a usa
+   * para refazer a página com o conteúdo original em vez de uma imagem. */
+  function paintFill(x, y, w, h, color) {
+    return { k: 'fill', x, y, w, h, color };
+  }
+
+  function paintClipEntry(entry, x0, y0, x1, y1) {
+    const nx0 = Math.max(entry.x, x0);
+    const ny0 = Math.max(entry.y, y0);
+    const nx1 = Math.min(entry.x + entry.w, x1);
+    const ny1 = Math.min(entry.y + entry.h, y1);
+    if (nx1 - nx0 < 0.01 || ny1 - ny0 < 0.01) return null;
+    const piece = { ...entry, x: nx0, y: ny0, w: nx1 - nx0, h: ny1 - ny0 };
+    if (entry.k === 'src') {
+      const fx = entry.sw / entry.w;
+      const fy = entry.sh / entry.h;
+      piece.sx = entry.sx + (nx0 - entry.x) * fx;
+      piece.sy = entry.sy + (ny0 - entry.y) * fy;
+      piece.sw = piece.w * fx;
+      piece.sh = piece.h * fy;
+    }
+    return piece;
+  }
+
+  function paintClip(list, x0, y0, x1, y1) {
+    return list.map(entry => paintClipEntry(entry, x0, y0, x1, y1)).filter(Boolean);
+  }
+
+  function paintMove(list, dx, dy) {
+    return list.map(entry => ({ ...entry, x: entry.x + dx, y: entry.y + dy }));
+  }
+
+  // O mesmo que applyOpsToCanvas: empurra (ou puxa) a coluna abaixo do corte.
+  function paintOps(list, ops, total, bgHex) {
+    let current = list;
+    ops.forEach((op, index) => {
+      const before = reflowOffsetAt(ops.slice(0, index), (op.x0 + op.x1) / 2, op.cut);
+      const y0 = op.cut + before;
+      const d = op.push;
+      if (!d || op.x1 <= op.x0 || y0 >= total) return;
+      const next = [];
+      current.forEach(entry => {
+        [
+          paintClipEntry(entry, -Infinity, -Infinity, op.x0, Infinity),
+          paintClipEntry(entry, op.x1, -Infinity, Infinity, Infinity),
+          paintClipEntry(entry, op.x0, -Infinity, op.x1, y0 + Math.min(0, d))
+        ].forEach(piece => piece && next.push(piece));
+        const below = paintClipEntry(entry, op.x0, y0, op.x1, Infinity);
+        if (below) next.push({ ...below, y: below.y + d });
+      });
+      if (d > 0) {
+        // O vão repete a faixa do corte (bordas verticais e fundos continuam).
+        current.forEach(entry => {
+          const band = paintClipEntry(entry, op.x0, y0, op.x1, y0 + 0.5);
+          if (band) next.push({ ...band, h: d, band: true });
+        });
+      } else {
+        next.push(paintFill(op.x0, total + d, op.x1 - op.x0, -d, bgHex));
+      }
+      current = paintClip(next, -Infinity, 0, Infinity, total);
+    });
+    return current;
   }
 
   // A página seguinte continua o texto (e pode receber ou ceder linhas), a não
@@ -1613,13 +1710,15 @@
     ctx.fillStyle = own.scan.bgHex;
     ctx.fillRect(0, 0, W, canvas.height);
     const stream = { own, ratio, canvas, items: [], lines: [], bottom: own.top, lastText: '' };
-    const place = (src, srcRatio, sy, h, dy) => {
+    stream.paint = [paintFill(0, 0, own.page.width, canvas.height / ratio, own.scan.bgHex)];
+    const place = (src, srcRatio, sy, h, dy, srcPaint) => {
       if (h <= 0) return;
       ctx.drawImage(src, 0, Math.round(sy * srcRatio), src.width, Math.max(1, Math.round(h * srcRatio)), 0, Math.round(dy * ratio), W, Math.max(1, Math.round(h * ratio)));
+      stream.paint.push(...paintMove(paintClip(srcPaint || [], -Infinity, sy, Infinity, sy + h), 0, dy - sy));
     };
     if (plan.incoming) {
       const { slab, y } = plan.incoming;
-      place(slab.canvas, slab.ratio, slab.sy, slab.h, y);
+      place(slab.canvas, slab.ratio, slab.sy, slab.h, y, slab.paint);
       slab.items.forEach(item => stream.items.push({ ...item, y: item.y + y }));
       slab.lines.forEach(line => stream.lines.push({ ...line, top: line.top + y, bottom: line.bottom + y }));
       stream.bottom = y + slab.h;
@@ -1628,7 +1727,7 @@
     const start = plan.ownStart;
     const shift = plan.ownShift;
     if (own.bottom > start) {
-      place(own.canvas, ratio, start, own.bottom - start, start + shift);
+      place(own.canvas, ratio, start, own.bottom - start, start + shift, own.paint);
       own.items.forEach(item => {
         const piece = clipItem(item, start, Infinity);
         if (piece) stream.items.push({ ...piece, y: piece.y + shift });
@@ -1643,7 +1742,7 @@
     if (plan.borrowed) {
       const { own: next, cut, y } = plan.borrowed;
       const delta = y - next.top;
-      place(next.canvas, next.ratio, next.top, cut - next.top, y);
+      place(next.canvas, next.ratio, next.top, cut - next.top, y, next.paint);
       next.items.forEach(item => {
         const piece = clipItem(item, -Infinity, cut);
         if (piece) stream.items.push({ ...piece, y: piece.y + delta });
@@ -1664,9 +1763,10 @@
       const anchor = item.kind === 'span' ? item.y + item.h * 0.5 : item.y;
       return anchor >= a - 0.5 && anchor < b ? item : null;
     }
-    const from = Math.max(top, a);
-    const to = Math.min(bottom, b);
-    if (to - from < 0.5) return null;
+    // Cortes de menos de 2px são arredondamento: o pedaço fica inteiro.
+    const from = Math.max(top, a) - top < 2 ? top : Math.max(top, a);
+    const to = bottom - Math.min(bottom, b) < 2 ? bottom : Math.min(bottom, b);
+    if (to - from < 2) return null;
     return { ...item, y: from, h: to - from, hiddenTop: item.hiddenTop + (from - top) };
   }
 
@@ -1737,7 +1837,7 @@
     stream.lines = stream.lines.filter(line => line.top < split - 0.5);
     const lastLine = lines.sort((a, b) => b.bottom - a.bottom)[0];
     const carry = {
-      canvas: stream.canvas, ratio: stream.ratio, sy: split, h: Math.max(0, stream.bottom - split),
+      canvas: stream.canvas, ratio: stream.ratio, paint: stream.paint, sy: split, h: Math.max(0, stream.bottom - split),
       items, lines, lastText: lastLine ? lastLine.seg.text : stream.lastText
     };
     stream.bottom = split;
@@ -1853,6 +1953,17 @@
       const paper = $(`#paper-${CSS.escape(pageId)}`);
       if (page?.type === 'pdf' && paper) restoreOriginalPage(page, paper, views);
     });
+    // Rede de segurança: a caixa principal de um bloco que não foi mostrado nesta
+    // passada não pode ficar parada no lugar antigo, por cima de outro texto.
+    flowTouched.forEach(pageId => {
+      (getPage(pageId)?.elements || []).forEach(element => {
+        if (!element.reflow) return;
+        const node = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"]`);
+        if (!node || views.get(element.id)?.some(view => view.node === node)) return;
+        node._clip = 0;
+        applyElementGeometry(node, element);
+      });
+    });
     // Vistas de texto que não existem mais.
     $$('.tail-view').forEach(tail => {
       if (!views.get(tail.dataset.tailOf)?.some(view => view.node === tail)) tail.remove();
@@ -1892,6 +2003,19 @@
     const from = Math.floor(own.top * ratio);
     const to = Math.ceil(Math.max(own.top, end) * ratio);
     if (to > from) ctx.drawImage(stream.canvas, 0, from, stream.canvas.width, to - from, 0, from, out.width, to - from);
+    const n = own.page.sourcePageNumber;
+    const paint = [paintFill(0, 0, page.width, height, own.scan.bgHex)];
+    if (own.geo.headerBottom > 0) paint.push({ k: 'src', n, sx: 0, sy: 0, sw: page.width, sh: own.geo.headerBottom, x: 0, y: 0, w: page.width, h: own.geo.headerBottom });
+    if (footerH > 0 && own.geo.footerTop < own.geo.base) {
+      const fh = own.geo.base - own.geo.footerTop;
+      const fy = height - fh;
+      paint.push({ k: 'src', n, sx: 0, sy: own.geo.footerTop, sw: page.width, sh: fh, x: 0, y: fy, w: page.width, h: fh });
+      if (isContinuation) own.geo.footer.filter(seg => /^\s*\d+\s*$/.test(seg.text)).forEach(seg => {
+        paint.push(paintFill(seg.left - 2, seg.top - own.geo.footerTop - 2 + fy, seg.right - seg.left + 4, seg.bottom - seg.top + 4, own.scan.bgHex));
+      });
+    }
+    paint.push(...paintClip(stream.paint || [], -Infinity, own.top, Infinity, Math.max(own.top, end)));
+    paper._paint = { list: paint, bg: own.scan.bgHex };
 
     presentPdfCanvas(paper, out, $('.pdf-canvas', paper), $('.pdf-canvas', paper)?.getAttribute('aria-label'));
     createThumbnailFromCanvas(page, out);
@@ -1949,6 +2073,7 @@
   }
 
   function restoreOriginalPage(page, paper, views) {
+    paper._paint = null;
     const source = sourceCanvases.get(paper);
     if (source) presentPdfCanvas(paper, source, $('.pdf-canvas', paper));
     if (source) createThumbnailFromCanvas(page, source);
@@ -2596,6 +2721,236 @@
     $$('.hover-box').forEach(node => node.remove());
   }
 
+  /* ── Figuras do PDF (imagens e desenhos) que viram imagens móveis ── */
+
+  const figureCache = new Map(); // número da página original → Promise<[{x, y, w, h}]>
+
+  function detectFigures(n) {
+    if (!pdfDocument) return Promise.resolve([]);
+    if (!figureCache.has(n)) figureCache.set(n, findFigures(n).catch(error => { console.warn(error); return []; }));
+    return figureCache.get(n);
+  }
+
+  async function findFigures(n) {
+    const OPS = window.pdfjsLib.OPS;
+    const sourcePage = await pdfDocument.getPage(n);
+    const viewport = sourcePage.getViewport({ scale: PDF_CSS_SCALE });
+    const V = viewport.transform;
+    const list = await sourcePage.getOperatorList();
+    const W = viewport.width;
+    const H = viewport.height;
+    const items = [];
+    let ctm = [1, 0, 0, 1, 0, 0];
+    const stack = [];
+    let pending = null;
+    let clipBox = null; // recorte atual (imagens costumam ser maiores que a área visível)
+    const intersect = (a, b) => ({ x0: Math.max(a.x0, b.x0), y0: Math.max(a.y0, b.y0), x1: Math.min(a.x1, b.x1), y1: Math.min(a.y1, b.y1) });
+    const clipped = item => {
+      if (!clipBox) return item;
+      const box = intersect(item, clipBox);
+      return { ...item, ...box, x1: Math.max(box.x0, box.x1), y1: Math.max(box.y0, box.y1) };
+    };
+    const boxOf = (x0, y0, x1, y1) => {
+      const M = PdfVector.mul(ctm, V);
+      const points = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map(([x, y]) => PdfVector.apply(M, x, y));
+      const xs = points.map(point => point[0]);
+      const ys = points.map(point => point[1]);
+      return { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
+    };
+    const curves = new Set([OPS.curveTo, OPS.curveTo2, OPS.curveTo3]);
+    const paints = new Set([OPS.stroke, OPS.closeStroke, OPS.fill, OPS.eoFill, OPS.fillStroke, OPS.eoFillStroke, OPS.closeFillStroke, OPS.closeEOFillStroke]);
+    const images = new Set([OPS.paintImageXObject, OPS.paintInlineImageXObject, OPS.paintImageMaskXObject, OPS.paintImageXObjectRepeat, OPS.paintImageMaskXObjectRepeat, OPS.paintSolidColorImageMask]);
+    for (let i = 0; i < list.fnArray.length; i++) {
+      const fn = list.fnArray[i];
+      const args = list.argsArray[i];
+      if (fn === OPS.save) stack.push({ ctm, clipBox });
+      else if (fn === OPS.restore) { const saved = stack.pop(); if (saved) ({ ctm, clipBox } = saved); }
+      else if (fn === OPS.transform) ctm = PdfVector.mul(args, ctm);
+      else if (fn === OPS.paintFormXObjectBegin) {
+        stack.push({ ctm, clipBox });
+        if (Array.isArray(args?.[0]) || ArrayBuffer.isView(args?.[0])) ctm = PdfVector.mul([...args[0]], ctm);
+      } else if (fn === OPS.paintFormXObjectEnd) { const saved = stack.pop(); if (saved) ({ ctm, clipBox } = saved); }
+      else if (fn === OPS.constructPath) {
+        // Caixa do caminho a partir das coordenadas (x, y) de cada comando.
+        const pathOps = args?.[0] || [];
+        const coords = args?.[1] || [];
+        let k = 0;
+        let x0 = Infinity; let y0 = Infinity; let x1 = -Infinity; let y1 = -Infinity;
+        const add = (x, y) => { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); };
+        let curve = false;
+        for (const op of pathOps) {
+          if (op === OPS.rectangle) { add(coords[k], coords[k + 1]); add(coords[k] + coords[k + 2], coords[k + 1] + coords[k + 3]); k += 4; }
+          else if (op === OPS.moveTo || op === OPS.lineTo) { add(coords[k], coords[k + 1]); k += 2; }
+          else if (op === OPS.curveTo) { add(coords[k], coords[k + 1]); add(coords[k + 2], coords[k + 3]); add(coords[k + 4], coords[k + 5]); k += 6; curve = true; }
+          else if (op === OPS.curveTo2 || op === OPS.curveTo3) { add(coords[k], coords[k + 1]); add(coords[k + 2], coords[k + 3]); k += 4; curve = true; }
+        }
+        pending = Number.isFinite(x0) ? { ...boxOf(x0, y0, x1, y1), curve } : null;
+      } else if (paints.has(fn)) {
+        if (pending) items.push(clipped(pending));
+        pending = null;
+      } else if (fn === OPS.clip || fn === OPS.eoClip) {
+        if (pending) clipBox = clipBox ? intersect(clipBox, pending) : { ...pending };
+      } else if (fn === OPS.endPath) pending = null;
+      else if (images.has(fn)) items.push(clipped({ ...boxOf(0, 0, 1, 1), image: true }));
+    }
+    const usable = items.filter(item => {
+      const w = item.x1 - item.x0;
+      const h = item.y1 - item.y0;
+      if (w * h > W * H * 0.4) return false;
+      if ((w < 2 && h > H * 0.5) || (h < 2 && w > W * 0.6)) return false;
+      return item.x1 > 0 && item.y1 > 0 && item.x0 < W && item.y0 < H;
+    });
+    // Agrupa o que se encosta (um desenho é feito de muitos traços).
+    const parent = usable.map((_, index) => index);
+    const find = i => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+    const gap = 4;
+    for (let i = 0; i < usable.length; i++) {
+      for (let j = i + 1; j < usable.length; j++) {
+        const a = usable[i];
+        const b = usable[j];
+        if (a.x0 - gap <= b.x1 && b.x0 - gap <= a.x1 && a.y0 - gap <= b.y1 && b.y0 - gap <= a.y1) parent[find(i)] = find(j);
+      }
+    }
+    const groups = new Map();
+    usable.forEach((item, index) => {
+      const root = find(index);
+      const group = groups.get(root) || { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity, curves: 0, images: 0 };
+      group.x0 = Math.min(group.x0, item.x0);
+      group.y0 = Math.min(group.y0, item.y0);
+      group.x1 = Math.max(group.x1, item.x1);
+      group.y1 = Math.max(group.y1, item.y1);
+      if (item.curve) group.curves++;
+      if (item.image) group.images++;
+      groups.set(root, group);
+    });
+    const page = state.pages.find(candidate => candidate.type === 'pdf' && candidate.sourcePageNumber === n);
+    const segments = (page && getTextModel(page)?.segments) || [];
+    const figures = [];
+    groups.forEach(group => {
+      const x0 = Math.max(0, group.x0);
+      const y0 = Math.max(0, group.y0);
+      const x1 = Math.min(W, group.x1);
+      const y1 = Math.min(H, group.y1);
+      const w = x1 - x0;
+      const h = y1 - y0;
+      if (w < 40 || h < 40 || w * h > W * H * 0.5) return;
+      if (!group.images && group.curves < 2) return;
+      // Quadros cheios de texto (tabelas, caixas de destaque) continuam sendo texto.
+      const textArea = segments.reduce((sum, seg) => {
+        const ix = Math.min(x1, seg.right) - Math.max(x0, seg.left);
+        const iy = Math.min(y1, seg.bottom) - Math.max(y0, seg.top);
+        return ix > 0 && iy > 0 ? sum + ix * iy : sum;
+      }, 0);
+      if (textArea > w * h * 0.3) return;
+      // Uma folga para levar junto bordas e contornos desenhados em cima do limite.
+      const pad = 3;
+      const fx = Math.max(0, x0 - pad);
+      const fy = Math.max(0, y0 - pad);
+      figures.push({ x: fx, y: fy, w: Math.min(W, x1 + pad) - fx, h: Math.min(H, y1 + pad) - fy });
+    });
+    return figures;
+  }
+
+  // Ponto na tela → ponto na página original (a paginação pode ter movido as coisas).
+  function displayToSource(page, paper, x, y) {
+    const list = paper._paint?.list;
+    if (list) {
+      for (let i = list.length - 1; i >= 0; i--) {
+        const e = list[i];
+        if (x < e.x || x > e.x + e.w || y < e.y || y > e.y + e.h) continue;
+        if (e.k !== 'src' || e.band) return null;
+        return { n: e.n, x: e.sx + (x - e.x) * e.sw / e.w, y: e.sy + (y - e.y) * e.sh / e.h };
+      }
+      return null;
+    }
+    return page?.type === 'pdf' ? { n: page.sourcePageNumber, x, y } : null;
+  }
+
+  async function figureAtPoint(paper, event) {
+    const page = getPage(paper.dataset.pageId);
+    if (!page || !pdfDocument) return null;
+    const zoom = state.zoom || 1;
+    const origin = paper.getBoundingClientRect();
+    const point = displayToSource(page, paper, (event.clientX - origin.left) / zoom, (event.clientY - origin.top) / zoom);
+    if (!point) return null;
+    const owner = state.pages.find(candidate => candidate.type === 'pdf' && candidate.sourcePageNumber === point.n);
+    if (!owner) return null;
+    const figures = await detectFigures(point.n);
+    const covers = owner.covers || [];
+    const figure = figures.find(box => point.x >= box.x && point.x <= box.x + box.w && point.y >= box.y && point.y <= box.y + box.h
+      && !covers.some(cover => Math.abs(cover.box.x - box.x) < 1 && Math.abs(cover.box.y - box.y) < 1));
+    return figure ? { owner, n: point.n, box: figure, paper, page } : null;
+  }
+
+  // Desenha só o recorte da figura, em alta resolução.
+  async function renderFigureImage(n, box, bgHex) {
+    const sourcePage = await pdfDocument.getPage(n);
+    const k = clamp(2400 / Math.max(box.w, box.h), 1, 3);
+    const viewport = sourcePage.getViewport({ scale: PDF_CSS_SCALE * k });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(box.w * k));
+    canvas.height = Math.max(1, Math.round(box.h * k));
+    const ctx = canvas.getContext('2d');
+    await sourcePage.render({ canvasContext: ctx, viewport, transform: [1, 0, 0, 1, -box.x * k, -box.y * k], annotationMode: window.pdfjsLib.AnnotationMode?.DISABLE }).promise;
+    // O fundo da página fica transparente: a figura pode passar por cima de outras coisas.
+    const [R, G, B] = parseCssColor(bgHex || '#ffffff');
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const px = data.data;
+    for (let i = 0; i < px.length; i += 4) {
+      const d = Math.abs(px[i] - R) + Math.abs(px[i + 1] - G) + Math.abs(px[i + 2] - B);
+      if (d < 30) px[i + 3] = d < 10 ? 0 : Math.round(px[i + 3] * (d - 10) / 20);
+    }
+    ctx.putImageData(data, 0, 0);
+    return canvas.toDataURL('image/png');
+  }
+
+  async function convertFigure(hit) {
+    const { owner, n, box } = hit;
+    await ensurePdfPageRendered(owner.id);
+    const ownerPaper = $(`#paper-${CSS.escape(owner.id)}`);
+    const source = ownerPaper && sourceCanvases.get(ownerPaper);
+    const bg = source ? pageScan(owner, source).bgHex : '#ffffff';
+    const src = await renderFigureImage(n, box, bg);
+    pushHistory();
+    const element = {
+      id: uid('image'), type: 'image', x: box.x, y: box.y, w: box.w, h: box.h,
+      z: state.nextZ++, opacity: 1, rotation: 0, src, alt: 'Figura do PDF',
+      pdfSource: { n, box: { ...box } }
+    };
+    owner.elements ||= [];
+    owner.elements.push(element);
+    owner.covers ||= [];
+    owner.covers.push({ id: element.id, box: { ...box }, bg });
+    $('.overlay-layer', ownerPaper)?.append(renderElement(owner, element));
+    hideHoverBox();
+    await runFlowLayoutNow();
+    selectElement(owner.id, element.id);
+    scheduleSessionSave();
+    showToast('A figura agora pode ser movida, girada e redimensionada.', 2600);
+  }
+
+  async function showFigureHover(paper, event) {
+    const hit = await figureAtPoint(paper, event);
+    if (!hit) return hideHoverBox();
+    const key = `figure:${hit.n}:${Math.round(hit.box.x)}:${Math.round(hit.box.y)}:${paper.id}`;
+    if (key === hoverKey) return;
+    // Mostra onde a figura está na tela.
+    const list = paper._paint?.list;
+    let rect = hit.box;
+    if (list) {
+      const e = [...list].reverse().find(entry => entry.k === 'src' && !entry.band && entry.n === hit.n
+        && hit.box.x + hit.box.w / 2 >= entry.sx && hit.box.x + hit.box.w / 2 <= entry.sx + entry.sw
+        && hit.box.y + 1 >= entry.sy - hit.box.h && hit.box.y <= entry.sy + entry.sh);
+      if (e) rect = { x: e.x + (hit.box.x - e.sx) * e.w / e.sw, y: e.y + (hit.box.y - e.sy) * e.h / e.sh, w: hit.box.w * e.w / e.sw, h: hit.box.h * e.h / e.sh };
+    }
+    hideHoverBox();
+    hoverKey = key;
+    const hover = document.createElement('div');
+    hover.className = 'hover-box figure';
+    Object.assign(hover.style, { left: `${rect.x - 3}px`, top: `${rect.y - 3}px`, width: `${rect.w + 6}px`, height: `${rect.h + 6}px` });
+    $('.overlay-layer', paper)?.append(hover);
+  }
+
   function createThumbnailFromCanvas(page, sourceCanvas) {
     try {
       const width = 92;
@@ -2701,7 +3056,11 @@
     const resizeHandle = document.createElement('span');
     resizeHandle.className = 'resize-handle';
     resizeHandle.title = 'Redimensionar';
-    node.append(body, dragHandle, resizeHandle);
+    const rotateHandle = document.createElement('span');
+    rotateHandle.className = 'rotate-handle';
+    rotateHandle.title = 'Girar (Shift: de 15 em 15°)';
+    rotateHandle.textContent = '↻';
+    node.append(body, dragHandle, resizeHandle, rotateHandle);
 
     node.addEventListener('pointerdown', event => {
       if (state.mode !== 'edit') return;
@@ -2714,6 +3073,7 @@
       if (element.type !== 'text') startElementDrag(event, page, element, node);
     });
     resizeHandle.addEventListener('pointerdown', event => startElementResize(event, page, element, node));
+    rotateHandle.addEventListener('pointerdown', event => startElementRotate(event, page, element, node));
     if (element.reflow) {
       node.classList.add('flow');
       observeReflowNode(node);
@@ -2727,6 +3087,8 @@
     node.style.top = `${element.y + (node._offsetY || 0)}px`;
     node.style.width = `${element.w}px`;
     node.style.height = element.reflow ? (node._clip != null ? `${node._clip}px` : 'auto') : `${element.h}px`;
+    // O recorte também como overflow: o exportador em imagem ignora clip-path.
+    if (element.reflow) node.style.overflow = node._clip != null ? 'hidden' : '';
     if (element.reflow && node.firstChild) node.firstChild.style.clipPath = node._clip != null ? `inset(0 0 calc(100% - ${node._clip}px) 0)` : '';
     node.style.opacity = String(element.opacity ?? 1);
     node.style.zIndex = String(element.z ?? 1);
@@ -2900,7 +3262,9 @@
     const rect = node.getBoundingClientRect();
     const width = dom.pageFloatToolbar.offsetWidth || 220;
     const left = clamp(rect.left + rect.width / 2 - width / 2, 10, window.innerWidth - width - 10);
-    const top = Math.max(64, rect.top - 46);
+    // Acima da alça de girar; se não couber, logo abaixo do elemento.
+    const above = rect.top - 82;
+    const top = above >= 64 ? above : Math.min(window.innerHeight - 50, rect.bottom + 14);
     dom.pageFloatToolbar.style.left = `${left}px`;
     dom.pageFloatToolbar.style.top = `${top}px`;
   }
@@ -3001,9 +3365,56 @@
     window.addEventListener('pointerup', endPointerOperation, { once: true });
   }
 
+  function startElementRotate(event, page, element, node) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    node.setPointerCapture?.(event.pointerId);
+    pushHistory();
+    const rect = node.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    pointerOperation = {
+      type: 'rotate', pointerId: event.pointerId, node, page, element, cx, cy,
+      startAngle: Math.atan2(event.clientY - cy, event.clientX - cx), rotation: Number(element.rotation) || 0
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', endPointerOperation, { once: true });
+  }
+
+  function normalizeAngle(value) {
+    const angle = ((value % 360) + 360) % 360;
+    return angle > 180 ? angle - 360 : angle;
+  }
+
+  function rotateSelectedElement(step = 90) {
+    const result = getElement();
+    if (!result || result.element.reflow) return;
+    pushHistory();
+    const { element } = result;
+    element.rotation = normalizeAngle(Math.round(((Number(element.rotation) || 0) + step) / step) * step);
+    const node = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"]`);
+    if (node) {
+      applyElementGeometry(node, element);
+      positionFloatToolbar(node);
+    }
+    scheduleSessionSave();
+  }
+
   function onPointerMove(event) {
     if (!pointerOperation) return;
     const op = pointerOperation;
+    if (op.type === 'rotate') {
+      const angle = Math.atan2(event.clientY - op.cy, event.clientX - op.cx);
+      let rotation = op.rotation + (angle - op.startAngle) * 180 / Math.PI;
+      rotation = event.shiftKey ? Math.round(rotation / 15) * 15 : Math.round(rotation * 2) / 2;
+      // Encosta no reto quando passa perto.
+      const nearest = Math.round(rotation / 90) * 90;
+      if (!event.shiftKey && Math.abs(rotation - nearest) < 2) rotation = nearest;
+      op.element.rotation = normalizeAngle(rotation);
+      applyElementGeometry(op.node, op.element);
+      return;
+    }
     const zoom = state.zoom || 1;
     const dx = (event.clientX - op.startX) / zoom;
     const dy = (event.clientY - op.startY) / zoom;
@@ -3211,6 +3622,7 @@
       });
       pdfDocument = await loadingTask.promise;
       softBoundaryCache.clear();
+      figureCache.clear();
 
       const newState = createEmptyState();
       newState.title = file.name.replace(/\.pdf$/i, '') || 'Documento PDF';
@@ -3385,7 +3797,663 @@
     return new Promise(resolve => requestAnimationFrame(() => resolve()));
   }
 
+  /* ── Exportação vetorial ───────────────────────────────────────
+   * O PDF sai com texto de verdade: páginas que não mudaram são copiadas do
+   * original; as editadas são refeitas com pedaços do conteúdo original
+   * (vetores, imagens e texto, cada trecho uma vez só) e o texto editado é
+   * escrito com fontes embutidas, palavra por palavra, onde aparece na tela. */
+
+  const PDF_FONT_FILES = {
+    'noto serif': { normal: { 400: 'noto-serif-%-400-normal', 700: 'noto-serif-%-700-normal' }, italic: { 400: 'noto-serif-%-400-italic', 700: 'noto-serif-%-700-italic' } },
+    'noto serif display': { normal: { 400: 'noto-serif-display-%-400-normal', 600: 'noto-serif-display-%-600-normal' }, italic: { 400: 'noto-serif-display-%-400-italic' } },
+    inter: { normal: { 400: 'inter-%-400-normal', 500: 'inter-%-500-normal', 600: 'inter-%-600-normal', 700: 'inter-%-700-normal' }, italic: { 400: 'inter-%-400-italic' } },
+    'dejavu sans': { normal: { 400: 'DejaVuSans', 700: 'DejaVuSans-Bold' }, italic: { 400: 'DejaVuSans-Oblique', 700: 'DejaVuSans-BoldOblique' } },
+    'dejavu serif': { normal: { 400: 'DejaVuSerif', 700: 'DejaVuSerif-Bold' }, italic: { 400: 'DejaVuSerif-Italic', 700: 'DejaVuSerif-BoldItalic' } }
+  };
+  const PDF_STANDARD_FAMILIES = [
+    [/^(arial|helvetica|liberation sans|verdana|tahoma|segoe ui|roboto|sans-serif|system-ui|ui-sans-serif)$/, ['Helvetica', 'HelveticaBold', 'HelveticaOblique', 'HelveticaBoldOblique']],
+    [/^(times new roman|times|georgia|liberation serif|serif|cambria|garamond)$/, ['TimesRoman', 'TimesRomanBold', 'TimesRomanItalic', 'TimesRomanBoldItalic']],
+    [/^(courier new|courier|monospace|consolas|liberation mono|ui-monospace)$/, ['Courier', 'CourierBold', 'CourierOblique', 'CourierBoldOblique']]
+  ];
+
+  // Peso mais próximo, como o navegador escolhe (CSS Fonts, "font-weight matching").
+  function nearestWeight(available, wanted) {
+    const list = available.map(Number).sort((a, b) => a - b);
+    if (list.includes(wanted)) return wanted;
+    const lighter = list.filter(w => w < wanted).reverse();
+    const heavier = list.filter(w => w > wanted);
+    if (wanted >= 400 && wanted <= 500) {
+      const up = heavier.filter(w => w <= 500);
+      return up[0] ?? lighter[0] ?? heavier[0];
+    }
+    return wanted > 500 ? heavier[0] ?? lighter[0] : lighter[0] ?? heavier[0];
+  }
+
+  function createPdfWriter(out) {
+    const PL = window.PDFLib;
+    const fontCache = new Map();
+    const imageCache = new Map();
+
+    async function loadFont(key) {
+      if (fontCache.has(key)) return fontCache.get(key);
+      const promise = (async () => {
+        if (key.startsWith('std:')) return out.embedFont(PL.StandardFonts[key.slice(4)]);
+        const response = await fetch(`vendor/fonts-ttf/${key}.ttf`);
+        if (!response.ok) throw new Error(`Fonte ${key} indisponível`);
+        return out.embedFont(await response.arrayBuffer(), { subset: true });
+      })();
+      fontCache.set(key, promise);
+      return promise;
+    }
+
+    function hasGlyph(font, key, ch) {
+      if (key.startsWith('std:')) {
+        try { font.encodeText(ch); return true; } catch (error) { return false; }
+      }
+      const fk = font.embedder?.font;
+      return fk ? fk.hasGlyphForCodePoint(ch.codePointAt(0)) : true;
+    }
+
+    // Arquivo de fonte para um caractere: a família pedida (latin ou latin-ext) ou a reserva DejaVu.
+    async function fontFor(style, ch) {
+      const weight = Number(style.weight) || 400;
+      const italic = /italic|oblique/.test(style.style);
+      const keys = [];
+      for (const raw of style.families) {
+        const family = raw.toLowerCase();
+        const files = PDF_FONT_FILES[family];
+        if (files) {
+          const set = italic && files.italic ? files.italic : files.normal;
+          const file = set[nearestWeight(Object.keys(set), weight)];
+          if (file.includes('%')) keys.push(file.replace('%', 'latin'), file.replace('%', 'latin-ext'));
+          else keys.push(file);
+          break;
+        }
+        const standard = PDF_STANDARD_FAMILIES.find(([pattern]) => pattern.test(family));
+        if (standard) {
+          keys.push(`std:${standard[1][(weight >= 600 ? 1 : 0) + (italic ? 2 : 0)]}`);
+          break;
+        }
+      }
+      const fallback = weight >= 600 ? (italic ? 'DejaVuSans-BoldOblique' : 'DejaVuSans-Bold') : (italic ? 'DejaVuSans-Oblique' : 'DejaVuSans');
+      keys.push(fallback, 'DejaVuSans', 'DejaVuSerif');
+      for (const key of keys) {
+        try {
+          const font = await loadFont(key);
+          if (hasGlyph(font, key, ch)) return { key, font };
+        } catch (error) {
+          console.warn(error);
+        }
+      }
+      return null;
+    }
+
+    async function embedImage(src) {
+      if (imageCache.has(src)) return imageCache.get(src);
+      const promise = (async () => {
+        let bytes;
+        let kind = '';
+        if (/^data:image\/png/i.test(src)) kind = 'png';
+        else if (/^data:image\/jpe?g/i.test(src)) kind = 'jpg';
+        if (kind) {
+          bytes = await (await fetch(src)).arrayBuffer();
+        } else {
+          const image = await loadImageElement(src);
+          const canvas = document.createElement('canvas');
+          canvas.width = image.naturalWidth;
+          canvas.height = image.naturalHeight;
+          canvas.getContext('2d').drawImage(image, 0, 0);
+          bytes = await (await fetch(canvas.toDataURL('image/png'))).arrayBuffer();
+          kind = 'png';
+        }
+        return kind === 'png' ? out.embedPng(bytes) : out.embedJpg(bytes);
+      })();
+      imageCache.set(src, promise);
+      return promise;
+    }
+
+    return { fontFor, embedImage };
+  }
+
+  function loadImageElement(src) {
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error('Imagem inválida.'));
+      image.src = src;
+    });
+  }
+
+  // Operadores escritos à mão (texto da página em px CSS, com y para baixo).
+  class PdfOps {
+    constructor(page) {
+      this.page = page;
+      this.parts = [];
+      this.names = new Map();
+    }
+    raw(text) { this.parts.push(text); }
+    cm(m) { this.parts.push(`${m.map(PdfVector.fmt).join(' ')} cm`); }
+    rgb(color, stroke = false) {
+      const [r, g, b] = parseCssColor(color);
+      this.parts.push(`${PdfVector.fmt(r / 255)} ${PdfVector.fmt(g / 255)} ${PdfVector.fmt(b / 255)} ${stroke ? 'RG' : 'rg'}`);
+    }
+    rect(x, y, w, h, op) { this.parts.push(`${PdfVector.fmt(x)} ${PdfVector.fmt(y)} ${PdfVector.fmt(w)} ${PdfVector.fmt(h)} re ${op}`); }
+    xobject(ref) {
+      const key = `x:${ref.toString()}`;
+      if (!this.names.has(key)) this.names.set(key, this.page.node.newXObject('X', ref).asString());
+      return this.names.get(key);
+    }
+    font(font) {
+      const key = `f:${font.ref.toString()}`;
+      if (!this.names.has(key)) this.names.set(key, this.page.node.newFontDictionary(font.name, font.ref).asString());
+      return this.names.get(key);
+    }
+    alpha(context, value) {
+      const key = `a:${value}`;
+      if (!this.names.has(key)) {
+        const dict = context.obj({ Type: 'ExtGState', ca: value, CA: value });
+        this.names.set(key, this.page.node.newExtGState('GS', context.register(dict)).asString());
+      }
+      this.parts.push(`${this.names.get(key)} gs`);
+    }
+    flush(context) {
+      if (!this.parts.length) return;
+      const stream = context.flateStream(new TextEncoder().encode(this.parts.join('\n') + '\n'));
+      this.page.node.addContentStream(context.register(stream));
+      this.parts = [];
+    }
+  }
+
+  function parseCssColor(value) {
+    const match = String(value || '').match(/rgba?\(([^)]+)\)/i);
+    if (match) {
+      const parts = match[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+      return [parts[0] || 0, parts[1] || 0, parts[2] || 0, parts.length > 3 ? parts[3] : 1];
+    }
+    const hex = String(value || '').match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+    if (hex) {
+      const h = hex[1].length === 3 ? hex[1].split('').map(c => c + c).join('') : hex[1];
+      return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), 1];
+    }
+    return [0, 0, 0, 1];
+  }
+
+  // Onde fica a linha de base dentro da caixa de um caractere, para cada fonte/tamanho.
+  const baselineCache = new Map();
+  function baselineRatio(cs) {
+    const key = `${cs.fontFamily}|${cs.fontWeight}|${cs.fontStyle}|${cs.fontSize}`;
+    if (baselineCache.has(key)) return baselineCache.get(key);
+    const probe = document.createElement('div');
+    probe.style.cssText = `position:absolute;left:-9999px;top:0;white-space:nowrap;line-height:normal;font-family:${cs.fontFamily};font-weight:${cs.fontWeight};font-style:${cs.fontStyle};font-size:${cs.fontSize}`;
+    const text = document.createElement('span');
+    text.textContent = 'Hg';
+    const mark = document.createElement('span');
+    mark.style.cssText = 'display:inline-block;width:0;height:0;vertical-align:baseline';
+    probe.append(text, mark);
+    document.body.append(probe);
+    const range = document.createRange();
+    range.selectNodeContents(text.firstChild);
+    const box = range.getBoundingClientRect();
+    const base = mark.getBoundingClientRect().bottom;
+    probe.remove();
+    const ratio = box.height ? clamp((base - box.top) / box.height, 0.5, 0.95) : 0.8;
+    baselineCache.set(key, ratio);
+    return ratio;
+  }
+
+  function textStyleOf(element, root) {
+    const cs = getComputedStyle(element);
+    let underline = false;
+    let strike = false;
+    for (let node = element; node && node !== root.parentElement; node = node.parentElement) {
+      const line = getComputedStyle(node).textDecorationLine || '';
+      if (line.includes('underline')) underline = true;
+      if (line.includes('line-through')) strike = true;
+    }
+    return {
+      cs,
+      families: cs.fontFamily.split(',').map(name => name.trim().replace(/^["']|["']$/g, '')),
+      weight: cs.fontWeight,
+      style: cs.fontStyle,
+      size: parseFloat(cs.fontSize) || 12,
+      color: cs.color,
+      spacing: parseFloat(cs.letterSpacing) || 0,
+      underline,
+      strike,
+      key: `${cs.fontFamily}|${cs.fontWeight}|${cs.fontStyle}|${cs.fontSize}|${cs.color}|${cs.letterSpacing}|${underline}|${strike}`
+    };
+  }
+
+  // Palavras visíveis de um bloco de texto, com posição na página (px CSS).
+  function collectWords(root, origin, clip) {
+    const zoom = state.zoom || 1;
+    const glyphs = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    const styles = new Map();
+    let node;
+    while ((node = walker.nextNode())) {
+      const parent = node.parentElement;
+      if (!parent || !node.data) continue;
+      if (!styles.has(parent)) {
+        const visible = parent.getClientRects().length > 0 && getComputedStyle(parent).visibility !== 'hidden';
+        styles.set(parent, visible ? textStyleOf(parent, root) : null);
+      }
+      const style = styles.get(parent);
+      if (!style) continue;
+      const text = node.data;
+      let offset = 0;
+      for (const ch of text) {
+        const length = ch.length;
+        range.setStart(node, offset);
+        range.setEnd(node, offset + length);
+        offset += length;
+        const rects = [...range.getClientRects()].filter(rect => rect.width > 0 || rect.height > 0);
+        if (!rects.length) {
+          if (/\s/.test(ch)) glyphs.push({ space: true });
+          continue;
+        }
+        const rect = rects[rects.length - 1];
+        const x = (rect.left - origin.left) / zoom;
+        const y = (rect.top - origin.top) / zoom;
+        const w = rect.width / zoom;
+        const h = rect.height / zoom;
+        const cy = y + h / 2;
+        if (clip && (cy < clip.y0 || cy > clip.y1)) { glyphs.push({ space: true }); continue; }
+        glyphs.push({ ch: /\s/.test(ch) ? ' ' : ch, x, y, w, h, style });
+      }
+    }
+    const words = [];
+    let word = null;
+    glyphs.forEach(glyph => {
+      if (glyph.space && !glyph.ch) { word = null; return; }
+      const sameLine = word && Math.abs(glyph.y - word.y) < Math.max(2, word.h * 0.4);
+      const contiguous = word && glyph.x >= word.right - 0.75 && glyph.x - word.right < word.style.size * 0.6;
+      if (!word || !sameLine || !contiguous || glyph.style.key !== word.style.key) {
+        if (glyph.ch === ' ') { word = null; return; }
+        word = { text: '', x: glyph.x, y: glyph.y, h: glyph.h, right: glyph.x, style: glyph.style };
+        words.push(word);
+      }
+      word.text += glyph.ch;
+      word.right = glyph.x + glyph.w;
+      word.h = Math.max(word.h, glyph.h);
+      if (glyph.ch === ' ') word = null;
+    });
+    return words;
+  }
+
+  async function drawWords(ops, writer, words) {
+    for (const word of words) {
+      const style = word.style;
+      const [r, g, b, a] = parseCssColor(style.color);
+      if (a === 0) continue;
+      const baseline = word.y + baselineRatio(style.cs) * word.h;
+      // Divide a palavra quando um caractere precisa de outra fonte (símbolos, alfabetos).
+      const pieces = [];
+      for (const ch of word.text) {
+        const choice = await writer.fontFor(style, ch);
+        if (!choice) continue;
+        const last = pieces[pieces.length - 1];
+        if (last && last.choice.key === choice.key) last.text += ch;
+        else pieces.push({ choice, text: ch });
+      }
+      let x = word.x;
+      ops.rgb(`rgb(${r},${g},${b})`);
+      pieces.forEach(piece => {
+        const font = piece.choice.font;
+        const name = ops.font(font);
+        const encoded = font.encodeText(piece.text).toString();
+        ops.raw(`BT ${name} ${PdfVector.fmt(style.size)} Tf ${PdfVector.fmt(style.spacing)} Tc 1 0 0 -1 ${PdfVector.fmt(x)} ${PdfVector.fmt(baseline)} Tm ${encoded} Tj ET`);
+        x += font.widthOfTextAtSize(piece.text, style.size) + style.spacing * [...piece.text].length;
+      });
+      if (style.underline || style.strike) {
+        const visible = word.text.replace(/\s+$/, '');
+        const end = Math.min(word.right, word.x + (x - word.x) - (word.text.length - visible.length) * style.size * 0.25);
+        const thickness = Math.max(0.6, style.size * 0.06);
+        ops.rgb(`rgb(${r},${g},${b})`);
+        if (style.underline) ops.rect(word.x, baseline + style.size * 0.1, Math.max(0, end - word.x), thickness, 'f');
+        if (style.strike) ops.rect(word.x, baseline - style.size * 0.3, Math.max(0, end - word.x), thickness, 'f');
+      }
+    }
+  }
+
+  // Originais: conteúdo de cada página de origem, preparado uma vez por exportação.
+  function createSourceForms(out, copiedPages) {
+    const PL = window.PDFLib;
+    const env = { PDFLib: PL, context: out.context, counter: 0 };
+    const cache = new Map();
+    const viewports = new Map();
+
+    async function viewportOf(n) {
+      if (!viewports.has(n)) {
+        const pdfPage = await pdfDocument.getPage(n);
+        viewports.set(n, pdfPage.getViewport({ scale: PDF_CSS_SCALE }).transform.slice());
+      }
+      return viewports.get(n);
+    }
+
+    async function get(n) {
+      if (cache.has(n)) return cache.get(n);
+      const page = copiedPages.get(n);
+      if (!page) return null;
+      const node = page.node;
+      const content = PdfVector.pageContent(PL, node);
+      const resources = node.Resources();
+      const box = node.MediaBox().asRectangle();
+      const bbox = [box.x, box.y, box.x + box.width, box.y + box.height];
+      const graphics = PdfVector.filterContent(env, content, resources, 'graphics', null, [1, 0, 0, 1, 0, 0]);
+      const gRef = out.context.register(out.context.flateStream(graphics.bytes, { Type: 'XObject', Subtype: 'Form', BBox: bbox, Resources: graphics.resources || resources }));
+      const V = await viewportOf(n);
+      const entry = {
+        n, V, gRef,
+        textForm(keep) {
+          const text = PdfVector.filterContent(env, content, resources, 'text', keep, [1, 0, 0, 1, 0, 0]);
+          if (!text.kept) return null;
+          return out.context.register(out.context.flateStream(text.bytes, { Type: 'XObject', Subtype: 'Form', BBox: bbox, Resources: text.resources || resources }));
+        }
+      };
+      cache.set(n, entry);
+      return entry;
+    }
+
+    return { get, viewportOf };
+  }
+
+  // Leva um retângulo da página de origem (px CSS) para outro na página de destino.
+  function regionMatrix(V, e) {
+    const fx = e.w / e.sw;
+    const fy = e.h / e.sh;
+    return PdfVector.mul(V, [fx, 0, 0, fy, e.x - e.sx * fx, e.y - e.sy * fy]);
+  }
+
+  async function drawPaintList(ops, sources, paint, pageW, pageH) {
+    const list = paint.list;
+    const fmt = PdfVector.fmt;
+    for (const e of list) {
+      if (e.w <= 0 || e.h <= 0) continue;
+      if (e.k === 'fill') {
+        ops.rgb(e.color);
+        ops.rect(e.x, e.y, e.w, e.h, 'f');
+        continue;
+      }
+      const source = await sources.get(e.n);
+      if (!source || e.sw <= 0 || e.sh <= 0) continue;
+      ops.raw('q');
+      ops.rect(e.x, e.y, e.w, e.h, 'W n');
+      ops.cm(regionMatrix(source.V, e));
+      ops.raw(`${ops.xobject(source.gRef)} Do`);
+      ops.raw('Q');
+    }
+    // Texto original: cada trecho entra uma vez, no pedaço que o mostra por cima.
+    const covered = (index, x, y) => {
+      for (let j = index + 1; j < list.length; j++) {
+        const o = list[j];
+        if (x >= o.x && x <= o.x + o.w && y >= o.y && y <= o.y + o.h) return true;
+      }
+      return false;
+    };
+    const groups = new Map();
+    list.forEach((e, index) => {
+      if (e.k !== 'src' || e.band || e.sw <= 0 || e.sh <= 0) return;
+      const fx = e.w / e.sw;
+      const fy = e.h / e.sh;
+      if (Math.abs(fx - 1) > 0.2 || Math.abs(fy - 1) > 0.2) return;
+      const key = [e.n, fmt(fx), fmt(fy), fmt(e.x - e.sx * fx), fmt(e.y - e.sy * fy)].join('|');
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push({ e, index, fx, fy });
+    });
+    for (const members of groups.values()) {
+      const first = members[0].e;
+      const source = await sources.get(first.n);
+      if (!source) continue;
+      const V = source.V;
+      const ref = source.textForm((ux, uy) => {
+        const sx = V[0] * ux + V[2] * uy + V[4];
+        const sy = V[1] * ux + V[3] * uy + V[5];
+        return members.some(({ e, index, fx, fy }) => {
+          if (sx < e.sx || sx > e.sx + e.sw || sy < e.sy || sy > e.sy + e.sh) return false;
+          const dx = e.x + (sx - e.sx) * fx;
+          const dy = e.y + (sy - e.sy) * fy;
+          if (dx < 0 || dx > pageW || dy < 0 || dy > pageH) return false;
+          return !covered(index, dx, dy);
+        });
+      });
+      if (!ref) continue;
+      ops.raw('q');
+      ops.cm(regionMatrix(V, first));
+      ops.raw(`${ops.xobject(ref)} Do`);
+      ops.raw('Q');
+    }
+  }
+
+  function rotationMatrix(element, cx, cy) {
+    const angle = (Number(element.rotation) || 0) * Math.PI / 180;
+    if (!angle) return null;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    return PdfVector.mul(PdfVector.mul([1, 0, 0, 1, -cx, -cy], [cos, sin, -sin, cos, 0, 0]), [1, 0, 0, 1, cx, cy]);
+  }
+
+  async function drawOverlayNode(ops, out, writer, sources, paper, node) {
+    const zoom = state.zoom || 1;
+    const isTail = node.classList.contains('tail-view');
+    const id = isTail ? node.dataset.tailOf : node.dataset.elementId;
+    const element = getElement(id)?.element;
+    if (!element) return;
+    const context = out.context;
+    const savedTransform = node.style.transform;
+    if (savedTransform) node.style.transform = 'none';
+    try {
+      const origin = paper.getBoundingClientRect();
+      const box = node.getBoundingClientRect();
+      const x = (box.left - origin.left) / zoom;
+      const y = (box.top - origin.top) / zoom;
+      const w = box.width / zoom;
+      const h = box.height / zoom;
+      ops.raw('q');
+      const rotation = rotationMatrix(element, x + w / 2, y + h / 2);
+      if (rotation) ops.cm(rotation);
+      const opacity = Number(element.opacity ?? 1);
+      if (opacity < 0.999) ops.alpha(context, clamp(opacity, 0, 1));
+
+      if (element.type === 'image') {
+        const image = $('.element-body', node);
+        const natW = image?.naturalWidth || element.w;
+        const natH = image?.naturalHeight || element.h;
+        const scale = Math.min(w / natW, h / natH);
+        const dw = natW * scale;
+        const dh = natH * scale;
+        const dx = x + (w - dw) / 2;
+        const dy = y + (h - dh) / 2;
+        if (element.src) {
+          const embedded = await writer.embedImage(element.src);
+          ops.raw('q');
+          ops.cm([dw, 0, 0, -dh, dx, dy + dh]);
+          ops.raw(`${ops.xobject(embedded.ref)} Do`);
+          ops.raw('Q');
+        }
+        // Figura tirada do PDF: os rótulos continuam como texto (invisível, sobre a imagem).
+        const source = element.pdfSource ? await sources.get(element.pdfSource.n) : null;
+        if (source) {
+          const box = element.pdfSource.box;
+          const V = source.V;
+          const ref = source.textForm((ux, uy) => {
+            const sx = V[0] * ux + V[2] * uy + V[4];
+            const sy = V[1] * ux + V[3] * uy + V[5];
+            return sx >= box.x && sx <= box.x + box.w && sy >= box.y && sy <= box.y + box.h;
+          });
+          if (ref) {
+            ops.raw('q 3 Tr');
+            ops.rect(dx, dy, dw, dh, 'W n');
+            ops.cm(regionMatrix(V, { sx: box.x, sy: box.y, sw: box.w, sh: box.h, x: dx, y: dy, w: dw, h: dh }));
+            ops.raw(`${ops.xobject(ref)} Do`);
+            ops.raw('Q');
+          }
+        }
+      } else if (element.type === 'text') {
+        const body = isTail ? node.firstElementChild : $('.element-body', node);
+        if (body) {
+          let clip = null;
+          if (isTail || (element.reflow && node._clip != null)) clip = { y0: y, y1: y + h };
+          const bg = parseCssColor(getComputedStyle(body).backgroundColor);
+          if (bg[3] > 0) {
+            ops.rgb(`rgb(${bg[0]},${bg[1]},${bg[2]})`);
+            const bodyBox = body.getBoundingClientRect();
+            const top = clip ? y : (bodyBox.top - origin.top) / zoom;
+            const bottom = clip ? y + h : (bodyBox.bottom - origin.top) / zoom;
+            ops.rect((bodyBox.left - origin.left) / zoom, top, bodyBox.width / zoom, bottom - top, 'f');
+          }
+          await drawWords(ops, writer, collectWords(body, origin, clip));
+        }
+      } else {
+        const body = $('.element-body', node);
+        const fill = parseCssColor(body ? getComputedStyle(body).backgroundColor : element.fill);
+        if (fill[3] > 0) {
+          if (fill[3] < 1 && opacity >= 0.999) ops.alpha(context, fill[3]);
+          ops.rgb(`rgb(${fill[0]},${fill[1]},${fill[2]})`);
+          ops.rect(x, y, w, h, 'f');
+        }
+      }
+      ops.raw('Q');
+    } finally {
+      if (savedTransform) node.style.transform = savedTransform;
+    }
+  }
+
+  async function exportVectorPdf() {
+    const PL = window.PDFLib;
+    const out = await PL.PDFDocument.create();
+    out.registerFontkit(window.fontkit);
+    out.setTitle(state.title || 'Documento');
+    out.setCreator('Natural PDF Studio');
+    out.setProducer('Natural PDF Studio');
+
+    updateProgress('Ajustando as páginas editadas…', 4);
+    await runFlowLayoutNow();
+    const pages = [...state.pages];
+
+    // Páginas originais usadas: copiadas de uma vez (fontes e imagens compartilhadas uma vez só).
+    const copiedPages = new Map();
+    if (pdfBuffer && pdfDocument) {
+      const needed = new Set();
+      pages.forEach(page => {
+        const paper = $(`#paper-${CSS.escape(page.id)}`);
+        if (page.type === 'pdf' && !paper?._paint) needed.add(page.sourcePageNumber);
+        paper?._paint?.list.forEach(e => { if (e.k === 'src') needed.add(e.n); });
+        (page.elements || []).forEach(element => { if (element.pdfSource) needed.add(element.pdfSource.n); });
+      });
+      const numbers = [...needed].filter(n => n >= 1 && n <= pdfDocument.numPages).sort((a, b) => a - b);
+      if (numbers.length) {
+        updateProgress('Lendo o PDF original…', 8);
+        const source = await PL.PDFDocument.load(pdfBuffer.slice(0), { ignoreEncryption: true, updateMetadata: false });
+        const copies = await out.copyPages(source, numbers.map(n => n - 1));
+        numbers.forEach((n, index) => copiedPages.set(n, copies[index]));
+      }
+    }
+    const sources = createSourceForms(out, copiedPages);
+    const writer = createPdfWriter(out);
+    const usedAsIs = new Set();
+
+    for (let i = 0; i < pages.length; i++) {
+      const page = pages[i];
+      const paper = $(`#paper-${CSS.escape(page.id)}`);
+      if (!paper) continue;
+      updateProgress(`Página ${i + 1} de ${pages.length}`, 10 + ((i + 1) / pages.length) * 86);
+      const widthPt = page.width * 0.75;
+      const heightPt = page.height * 0.75;
+      let target;
+      let toPage;
+      const n = page.sourcePageNumber;
+      if (page.type === 'pdf' && !paper._paint && copiedPages.has(n) && !usedAsIs.has(n)) {
+        target = copiedPages.get(n);
+        out.addPage(target);
+        usedAsIs.add(n);
+        const ctx = out.context;
+        target.node.wrapContentStreams(ctx.register(ctx.stream('q\n')), ctx.register(ctx.stream('\nQ\n')));
+        toPage = PdfVector.invert(await sources.viewportOf(n));
+      } else {
+        target = out.addPage([widthPt, heightPt]);
+        toPage = [0.75, 0, 0, -0.75, 0, heightPt];
+      }
+      const ops = new PdfOps(target);
+      ops.raw('q');
+      ops.cm(toPage);
+      if (paper._paint) {
+        await drawPaintList(ops, sources, paper._paint, page.width, page.height);
+      } else if (page.type === 'pdf' && !usedAsIs.has(n)) {
+        // Sem o PDF original (projeto antigo): usa a imagem da tela.
+        const canvas = $('.pdf-canvas', paper);
+        if (canvas?.width) {
+          const image = await out.embedJpg(await (await fetch(canvas.toDataURL('image/jpeg', 0.9))).arrayBuffer());
+          ops.raw('q');
+          ops.cm([page.width, 0, 0, -page.height, 0, page.height]);
+          ops.raw(`${ops.xobject(image.ref)} Do`);
+          ops.raw('Q');
+        }
+      }
+      // Documento em branco: o texto corrido da página.
+      const flowEditor = $('.flow-editor', paper);
+      if (flowEditor) await drawWords(ops, writer, collectWords(flowEditor, paper.getBoundingClientRect(), null));
+      // Caixas, imagens e textos editados, na ordem em que aparecem uns sobre os outros.
+      const overlay = $('.overlay-layer', paper);
+      const nodes = overlay ? [...overlay.children].filter(node => node.classList.contains('editor-element')) : [];
+      for (const item of nodes.map((node, index) => ({ node, index, z: Number(node.style.zIndex) || 0 })).sort((a, b) => a.z - b.z || a.index - b.index)) {
+        await drawOverlayNode(ops, out, writer, sources, paper, item.node);
+      }
+      ops.raw('Q');
+      ops.flush(out.context);
+      if (i % 4 === 3) await nextFrame();
+    }
+
+    // Páginas originais que só serviram de fonte não ficam no arquivo.
+    copiedPages.forEach((page, n) => {
+      if (usedAsIs.has(n)) return;
+      const contents = page.node.get(PL.PDFName.of('Contents'));
+      const refs = contents instanceof PL.PDFArray ? contents.asArray() : [contents];
+      refs.forEach(ref => { if (ref instanceof PL.PDFRef) out.context.delete(ref); });
+      out.context.delete(page.ref);
+    });
+
+    updateProgress('Finalizando arquivo…', 98);
+    const bytes = await out.save({ useObjectStreams: true });
+    return new Blob([bytes], { type: 'application/pdf' });
+  }
+
   async function exportPdf() {
+    if (!state.pages.length) return;
+    if (window.PDFLib && window.fontkit && window.PdfVector) {
+      setProgress('Gerando PDF', 'Preparando páginas…', 2);
+      const previousZoom = state.zoom;
+      const previousPage = state.currentPageId;
+      let blob = null;
+      try {
+        isExporting = true;
+        clearSelection();
+        document.body.classList.add('export-mode');
+        setZoom(1);
+        await nextFrame();
+        blob = await exportVectorPdf();
+      } catch (error) {
+        console.error(error);
+      } finally {
+        isExporting = false;
+        document.body.classList.remove('export-mode');
+        setZoom(previousZoom);
+        state.currentPageId = previousPage;
+        hideProgress();
+      }
+      if (blob) {
+        downloadBlob(blob, `${cleanFileName(state.title)}.pdf`);
+        showToast('PDF gerado com texto selecionável.');
+        return;
+      }
+      showToast('Não deu para gerar o PDF com texto. Gerando como imagem…', 3000);
+    }
+    return exportRasterPdf();
+  }
+
+  // Alternativa: cada página vira uma imagem (só se a exportação com texto falhar).
+  async function exportRasterPdf() {
     if (!state.pages.length) return;
     if (!window.html2canvas || !window.jspdf?.jsPDF) {
       showToast('Exportador direto indisponível. Abrindo a impressão do navegador.');
@@ -3643,6 +4711,7 @@
           standardFontDataUrl: 'vendor/standard_fonts/'
         }).promise;
         softBoundaryCache.clear();
+      figureCache.clear();
       } else pdfDocument = null;
       updateProgress('Montando editor…', 75);
       renderDocument({ scrollToCurrent: false });
@@ -3732,6 +4801,7 @@
           standardFontDataUrl: 'vendor/standard_fonts/'
         }).promise;
         softBoundaryCache.clear();
+      figureCache.clear();
       } else pdfDocument = null;
       renderDocument({ scrollToCurrent: false });
       if (getPage()?.type === 'pdf') await ensurePdfPageRendered(state.currentPageId);
@@ -3871,6 +4941,7 @@
 
     $('#fillColor').addEventListener('input', event => applyFillColor(event.target.value));
     $('#floatDuplicate').addEventListener('click', duplicateSelectedElement);
+    $('#floatRotate').addEventListener('click', () => rotateSelectedElement(90));
     $('#floatDelete').addEventListener('click', deleteSelectedElement);
 
     $('#restoreSessionBtn').addEventListener('click', restoreSavedSession);
@@ -3880,6 +4951,16 @@
     dom.pagesHost.addEventListener('pointerup', event => {
       if (event.button !== 0 || pointerOperation) return;
       const span = event.target.closest?.('.text-layer span');
+      const dragged = window.getSelection();
+      if (!span && state.mode === 'edit' && !event.target.closest?.('.editor-element') && (!dragged || dragged.isCollapsed || !dragged.toString().trim())) {
+        const paper = event.target.closest?.('.paper');
+        if (paper) {
+          figureAtPoint(paper, event)
+            .then(hit => hit && convertFigure(hit))
+            .catch(error => { console.error(error); showToast('Não foi possível soltar essa figura.'); });
+        }
+        return;
+      }
       if (!span || span.classList.contains('converted')) return;
       const selection = window.getSelection();
       if (selection && !selection.isCollapsed && selection.toString().trim()) return;
@@ -3892,7 +4973,21 @@
     dom.pagesHost.addEventListener('pointerover', event => {
       cancelAnimationFrame(hoverFrame);
       const span = event.target.closest?.('.text-layer span');
-      hoverFrame = requestAnimationFrame(() => (span && !event.buttons ? showHoverBox(span) : hideHoverBox()));
+      const paper = !span && !event.buttons && !event.target.closest?.('.editor-element') ? event.target.closest?.('.paper') : null;
+      hoverFrame = requestAnimationFrame(() => {
+        if (span && !event.buttons) showHoverBox(span);
+        else if (paper && state.mode === 'edit') showFigureHover(paper, event).catch(() => hideHoverBox());
+        else hideHoverBox();
+      });
+    });
+    // Sobre o fundo da página o pointerover não se repete: acompanha o movimento.
+    let figureFrame = 0;
+    dom.pagesHost.addEventListener('pointermove', event => {
+      if (event.buttons || event.target.closest?.('.text-layer span, .editor-element')) return;
+      const paper = event.target.closest?.('.paper');
+      if (!paper || state.mode !== 'edit') return;
+      cancelAnimationFrame(figureFrame);
+      figureFrame = requestAnimationFrame(() => showFigureHover(paper, event).catch(() => hideHoverBox()));
     });
     dom.pagesHost.addEventListener('pointerleave', hideHoverBox);
 

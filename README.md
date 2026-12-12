@@ -8,9 +8,10 @@ Editor de PDF que roda inteiro no navegador, pensado para ser o mais simples pos
 2. **Clique em qualquer texto** para editar ali mesmo. O bloco inteiro (os parágrafos seguidos da mesma coluna) vira editável com a mesma fonte, tamanho, cor e espaçamento; o cursor fica onde você clicou.
 3. **Selecione e digite por cima**, ou aperte *Delete* para apagar. A seleção pode atravessar vários parágrafos.
 4. Enquanto edita, aparece uma barra de formatação (fonte, tamanho, negrito, itálico, sublinhado, cor e alinhamento) e o botão **Restaurar original**, que desfaz as edições daquele bloco.
-5. **Baixar → PDF** gera o arquivo final. Também dá para baixar uma página HTML ou o projeto editável (.json).
+5. **Imagens e desenhos do PDF**: passe o mouse sobre uma figura (aparece um contorno tracejado) e clique. Ela vira uma imagem solta, que dá para **arrastar, redimensionar e girar** (pela alça redonda acima dela, com Shift para ir de 15 em 15°, ou pelo botão **Girar**, de 90 em 90°). O lugar original fica vazio.
+6. **Baixar → PDF** gera o arquivo final, **com texto de verdade** (selecionável, pesquisável e legível por outros programas e IAs). Também dá para baixar uma página HTML ou o projeto editável (.json).
 
-Outros recursos: inserir caixas de texto, imagens, áreas de cobertura e realces; reorganizar, duplicar e excluir páginas; criar um documento A4 em branco; desfazer com Ctrl+Z; zoom com Ctrl + rolagem. A sessão fica salva no navegador.
+Outros recursos: inserir caixas de texto, imagens, áreas de cobertura e realces (todos podem ser girados); reorganizar, duplicar e excluir páginas; criar um documento A4 em branco; desfazer com Ctrl+Z; zoom com Ctrl + rolagem. A sessão fica salva no navegador.
 
 ## Como abrir no Windows
 
@@ -67,7 +68,7 @@ Um PDF não funciona internamente como um documento Word: o texto pode estar fra
 - **Cabeçalhos e rodapés** (texto dentro das margens, como o número da página) ficam fixos em cada página.
 - Um título não fica sozinho no fim de uma página: vai junto com o texto que ele abre.
 - Se a página seguinte começa uma **seção nova** (um título grande no topo), o texto não invade a seção: entra uma página nova entre as duas, com o mesmo cabeçalho e rodapé (sem o número de página).
-- Dentro de uma **tabela**, a célula editada usa a largura entre as bordas, ocupa primeiro o espaço livre da linha e depois empurra as linhas de baixo, com as bordas acompanhando.
+- Dentro de uma **tabela**, a célula editada usa a largura entre as bordas, ocupa primeiro o espaço livre da linha e depois faz a **linha inteira da tabela** crescer: as outras colunas e tudo o que vem abaixo descem juntos, com as bordas acompanhando.
 
 ### Fontes
 
@@ -79,15 +80,15 @@ Essa abordagem preserva o visual do PDF e funciona inclusive quando a estrutura 
 
 ### PDF
 
-O botão **PDF** gera o arquivo diretamente no navegador. O resultado preserva visualmente:
+O botão **PDF** gera o arquivo diretamente no navegador (com [pdf-lib](https://pdf-lib.js.org)), **sem transformar as páginas em imagem**:
 
-- as páginas originais;
-- os textos substituídos;
-- as imagens;
-- os realces;
-- as páginas A4 criadas no editor.
+- páginas que não foram mexidas são copiadas do PDF original, como estão;
+- páginas editadas (ou que receberam linhas de outra página) são remontadas a partir do conteúdo original: vetores, imagens e o texto que sobrou continuam sendo os objetos originais, cada trecho uma vez só, sem texto escondido por baixo;
+- o texto editado e as caixas de texto saem como **texto real**, palavra por palavra na posição exata da tela, com as fontes incluídas embutidas (só os caracteres usados);
+- imagens, figuras soltas, coberturas e realces mantêm posição, tamanho, rotação e transparência;
+- as páginas A4 criadas no editor também saem com texto.
 
-A exportação direta é visual e rasterizada. Em documentos muito grandes, a qualidade é ajustada automaticamente para reduzir uso de memória.
+Com isso o arquivo pode ser lido, pesquisado e corrigido automaticamente por outros programas (inclusive IAs). Se algo der errado na montagem, o editor avisa e usa a exportação antiga, em imagem.
 
 ### HTML
 
@@ -124,6 +125,7 @@ natural_pdf_editor/
 ├── index.html
 ├── styles.css
 ├── app.js
+├── pdf-vector.js   (leitura e filtragem do conteúdo das páginas originais)
 ├── .nojekyll
 ├── iniciar-windows.bat
 ├── iniciar.sh
@@ -133,15 +135,19 @@ natural_pdf_editor/
     ├── html2canvas.min.js
     ├── jspdf.umd.min.js
     ├── jszip.min.js
+    ├── pdf-lib.min.js
+    ├── fontkit.umd.min.js
     ├── cmaps/
     ├── standard_fonts/
     ├── fonts/          (Noto Serif, Noto Serif Display, Inter e DejaVu em WOFF2)
+    ├── fonts-ttf/      (as mesmas fontes em TTF, para embutir no PDF exportado)
     └── licenses/
 ```
 
 ## Bibliotecas incluídas
 
 - Mozilla PDF.js
+- pdf-lib e @pdf-lib/fontkit
 - html2canvas
 - jsPDF
 - JSZip
@@ -154,6 +160,8 @@ As licenças estão na pasta `vendor/licenses`.
 - O projeto não executa OCR.
 - A edição de texto existente é uma substituição visual, não uma alteração semântica do objeto textual original.
 - PDFs com muitas páginas podem levar alguns minutos para exportar.
-- O PDF exportado diretamente é rasterizado. O HTML mantém texto pesquisável nas páginas A4 e uma camada textual invisível nas páginas importadas.
+- O HTML exportado usa imagens das páginas com uma camada de texto invisível; para um arquivo com texto real, use o PDF.
+- Links e anotações das páginas remontadas não são mantidos (nas páginas não mexidas, sim).
 - Números de página impressos no PDF não são renumerados quando uma página nova é inserida antes de uma seção.
-- Rótulos com letras espaçadas e textos dentro de desenhos ficam como imagem; cabeçalho e rodapé não são editáveis como texto.
+- Rótulos com letras espaçadas e textos dentro de desenhos não são editáveis (continuam texto no PDF exportado); cabeçalho e rodapé não são editáveis como texto.
+- A detecção de figuras procura imagens e desenhos com curvas; quadros cheios de texto (tabelas, caixas de destaque) continuam sendo texto.

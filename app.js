@@ -7,7 +7,19 @@
   const A4_WIDTH_PX = 210 * 96 / 25.4;
   const A4_HEIGHT_PX = 297 * 96 / 25.4;
   const PDF_CSS_SCALE = 96 / 72;
-  const MAX_CANVAS_PIXELS = 16 * 1024 * 1024;
+  // Celulares têm pouca memória: o canvas de cada página fica menor (e as
+  // páginas longe da tela são liberadas, ver releaseFarPage).
+  const COARSE_POINTER = Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+  const LOW_MEMORY = (COARSE_POINTER && Math.min(screen.width || 0, screen.height || 0) < 900) || (navigator.deviceMemory > 0 && navigator.deviceMemory <= 2);
+  const MAX_CANVAS_PIXELS = (LOW_MEMORY ? 4 : 16) * 1024 * 1024;
+  // Distância (px da tela) em que as páginas são desenhadas antes de aparecer,
+  // e a partir da qual devolvem a memória.
+  const RENDER_MARGIN = LOW_MEMORY ? 800 : 1300;
+  const RELEASE_MARGIN = LOW_MEMORY ? 1800 : 7000;
+  const ZOOM_MIN = 0.25;
+  const ZOOM_MAX = 2.2;
+  // Mesma largura do @media de celular no styles.css.
+  const compactQuery = window.matchMedia?.('(max-width: 820px)') || { matches: false };
   const DB_NAME = 'natural-pdf-studio';
   const DB_STORE = 'sessions';
   const DB_KEY = 'current';
@@ -70,6 +82,11 @@
   const pendingReflow = new Set(); // elementos ainda sendo medidos na conversão
   const continuationWarned = new Set();
   let reflowObserver = null;
+  let farPageObserver = null;
+  let lastTouchTap = null; // último toque na página: âncora do zoom de leitura
+  let lastTouchTime = 0;
+  let multiTouch = false; // gesto com dois dedos em andamento: não é um toque no texto
+  let pinchScale = 1; // escala extra da prévia da pinça (só durante o gesto)
 
   if (window.pdfjsLib) {
     window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
@@ -87,6 +104,7 @@
       fileName: '',
       mode: 'edit',
       zoom: 1,
+      zoomFit: false,
       currentPageId: null,
       nextZ: 1,
       createdAt: new Date().toISOString(),
@@ -171,7 +189,7 @@
     document.body.append(anchor);
     anchor.click();
     anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
 
   function readFileAsDataURL(file) {
@@ -295,6 +313,8 @@
     const hasDocument = state.pages.length > 0;
     dom.app.classList.toggle('no-document', !hasDocument);
     dom.app.classList.toggle('has-document', hasDocument);
+    document.body.classList.toggle('has-document', hasDocument);
+    if (!hasDocument) setPagesDrawer(false);
     dom.documentTitle.textContent = hasDocument ? (state.title || state.fileName || 'Documento') : 'Natural PDF Studio';
     dom.documentSubtitle.textContent = hasDocument ? `${state.pages.length} página${state.pages.length === 1 ? '' : 's'} · clique no texto para editar` : 'editor de PDF no navegador';
     dom.pageCountLabel.textContent = String(state.pages.length);
@@ -312,9 +332,13 @@
   }
 
 
-  function setZoom(value) {
-    state.zoom = clamp(Number(value) || 1, 0.4, 2.2);
+  // mode: 'fit' (ajustado à largura da tela, refeito ao girar o aparelho),
+  // 'manual' (escolhido pela pessoa) ou nada (mantém o que estava).
+  function setZoom(value, mode) {
+    state.zoom = clamp(Number(value) || 1, ZOOM_MIN, ZOOM_MAX);
+    if (mode) state.zoomFit = mode === 'fit';
     $('#zoomLabel').textContent = `${Math.round(state.zoom * 100)}%`;
+    dom.pagesHost.style.setProperty('--zoom', String(state.zoom));
     $$('.page-shell').forEach(shell => {
       const page = getPage(shell.dataset.pageId);
       if (!page) return;
@@ -325,6 +349,68 @@
     });
     schedulePdfRerender();
     scheduleSessionSave();
+  }
+
+  // Zoom em que a página mais larga ocupa a largura da área de trabalho.
+  function fitWidthZoom(pages = state.pages) {
+    const widest = Math.max(1, ...pages.map(page => Number(page.width) || 0));
+    const style = getComputedStyle(dom.pagesHost);
+    const padding = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+    const available = Math.max(120, (dom.workspace.clientWidth || window.innerWidth) - padding);
+    // No celular não amplia além de 100% só para encher a tela.
+    return clamp(available / widest, ZOOM_MIN, compactQuery.matches ? 1 : 1.5);
+  }
+
+  // Ao abrir um documento no celular, a página cabe inteira na largura da tela.
+  function adaptZoomToScreen(target) {
+    if (!compactQuery.matches || !target?.pages?.length) return;
+    const fit = fitWidthZoom(target.pages);
+    if (target.zoomFit || (Number(target.zoom) || 1) > fit + 0.001) {
+      target.zoom = fit;
+      target.zoomFit = true;
+    }
+  }
+
+  // Ponto do documento sob (x, y), guardado como fração da página: depois de
+  // mudar o zoom, a rolagem é ajustada para ele continuar no mesmo lugar da tela.
+  function zoomAnchorAt(x, y) {
+    let best = null;
+    let bestDistance = Infinity;
+    for (const shell of $$('.page-shell', dom.pagesHost)) {
+      const rect = shell.getBoundingClientRect();
+      const distance = y < rect.top ? rect.top - y : y > rect.bottom ? y - rect.bottom : 0;
+      if (distance < bestDistance) {
+        best = { shell, rect };
+        bestDistance = distance;
+        if (!distance) break;
+      }
+    }
+    if (!best || !best.rect.width || !best.rect.height) return null;
+    return { pageId: best.shell.dataset.pageId, fx: (x - best.rect.left) / best.rect.width, fy: (y - best.rect.top) / best.rect.height };
+  }
+
+  // Pixels da tela por pixel da página, contando a prévia da pinça em andamento.
+  // Toda medida feita com getBoundingClientRect passa por aqui.
+  function viewScale() {
+    return (state.zoom || 1) * pinchScale;
+  }
+
+  function restoreZoomAnchor(anchor, x, y) {
+    const shell = anchor && $(`#shell-${CSS.escape(anchor.pageId)}`);
+    if (!shell) return;
+    const rect = shell.getBoundingClientRect();
+    dom.workspace.scrollLeft += rect.left + anchor.fx * rect.width - x;
+    dom.workspace.scrollTop += rect.top + anchor.fy * rect.height - y;
+  }
+
+  // Zoom mantendo parado o ponto (x, y) da tela (por padrão, o centro da área de trabalho).
+  function zoomAround(value, mode, x, y) {
+    const view = dom.workspace.getBoundingClientRect();
+    const px = x ?? view.left + view.width / 2;
+    const py = y ?? view.top + view.height / 2;
+    const anchor = zoomAnchorAt(px, py);
+    setZoom(value, mode);
+    restoreZoomAnchor(anchor, px, py);
   }
 
   function renderDocument(options = {}) {
@@ -371,6 +457,7 @@
       });
       if (page.type === 'pdf' && page.originalHeightPt) page.height = page.originalHeightPt * PDF_CSS_SCALE;
     });
+    adaptZoomToScreen(loaded);
     return loaded;
   }
 
@@ -438,8 +525,13 @@
 
     paper.addEventListener('pointerdown', event => {
       if (event.target === paper || event.target.classList.contains('overlay-layer') || event.target.classList.contains('pdf-canvas') || event.target.classList.contains('text-layer') || event.target.classList.contains('blank-page-base')) {
-        setCurrentPage(page.id, false);
-        clearSelection();
+        const deselect = () => {
+          setCurrentPage(page.id, false);
+          clearSelection();
+        };
+        // No toque, só um toque de verdade tira a seleção: rolar a página, não.
+        if (event.pointerType === 'touch') onTouchTap(event, deselect);
+        else deselect();
       }
     });
 
@@ -500,7 +592,10 @@
     meta.className = 'thumb-meta';
     meta.innerHTML = `<strong>Página ${index + 1}</strong><small>${escapeHtml(pageLabel(page))}</small>`;
     button.append(preview, meta);
-    button.addEventListener('click', () => scrollToPage(page.id));
+    button.addEventListener('click', () => {
+      scrollToPage(page.id);
+      setPagesDrawer(false);
+    });
     return button;
   }
 
@@ -513,7 +608,7 @@
         if (page?.type === 'pdf') ensurePdfPageRendered(pageId).catch(error => console.error(error));
         if (page?.type === 'continuation') ensurePdfPageRendered(page.parentId).catch(error => console.error(error));
       });
-    }, { root: dom.workspace, rootMargin: '1300px 0px', threshold: 0.01 });
+    }, { root: dom.workspace, rootMargin: `${RENDER_MARGIN}px 0px`, threshold: 0.01 });
 
     currentPageObserver = new IntersectionObserver(entries => {
       const visible = entries
@@ -522,17 +617,34 @@
       if (visible[0]) setCurrentPage(visible[0].target.dataset.pageId, false);
     }, { root: dom.workspace, rootMargin: '-34% 0px -50% 0px', threshold: [0.01, 0.2, 0.5, 0.8] });
 
+    // Páginas muito longe da tela devolvem a memória do canvas (são desenhadas
+    // de novo quando voltarem a aparecer). No celular isso evita a aba fechar.
+    farPageObserver = new IntersectionObserver(entries => {
+      entries.forEach(entry => { if (!entry.isIntersecting) releaseFarPage(entry.target.dataset.pageId); });
+    }, { root: dom.workspace, rootMargin: `${RELEASE_MARGIN}px 0px` });
+
     $$('.page-shell').forEach(shell => {
       pageRenderObserver.observe(shell);
       currentPageObserver.observe(shell);
+      farPageObserver.observe(shell);
     });
+  }
+
+  // Só páginas sem nenhuma edição: as editadas guardam a composição do reflow.
+  function releaseFarPage(pageId) {
+    const page = getPage(pageId);
+    if (!page || page.type !== 'pdf' || isExporting || renderPromises.has(pageId) || pageId === state.currentPageId) return;
+    if (flowTouched.has(pageId) || pageHasReflow(page) || continuationOf(page)) return;
+    releasePdfPageRender(pageId);
   }
 
   function disconnectObservers() {
     pageRenderObserver?.disconnect();
     currentPageObserver?.disconnect();
+    farPageObserver?.disconnect();
     pageRenderObserver = null;
     currentPageObserver = null;
+    farPageObserver = null;
     reflowObserver?.disconnect();
   }
 
@@ -624,7 +736,7 @@
     const view = dom.workspace.getBoundingClientRect();
     const nearby = $$('.page-shell').filter(shell => {
       const rect = shell.getBoundingClientRect();
-      return rect.bottom > view.top - 1300 && rect.top < view.bottom + 1300;
+      return rect.bottom > view.top - RENDER_MARGIN && rect.top < view.bottom + RENDER_MARGIN;
     });
     for (const shell of nearby) {
       if (isExporting) return;
@@ -660,7 +772,7 @@
       layer.append(span);
 
       const targetWidth = item.width * viewport.scale;
-      const measuredWidth = (span.getBoundingClientRect().width / (state.zoom || 1)) || 1;
+      const measuredWidth = (span.getBoundingClientRect().width / viewScale()) || 1;
       const scaleX = targetWidth > 0 ? targetWidth / measuredWidth : 1;
       span.style.transform = `rotate(${angle}rad) scaleX(${scaleX})`;
       span.dataset.fontSize = String(fontHeight);
@@ -1417,7 +1529,7 @@
     const body = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"] > .element-body`);
     const tops = [0];
     if (body) {
-      const zoom = state.zoom || 1;
+      const zoom = viewScale();
       const origin = body.getBoundingClientRect().top;
       const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
       const range = document.createRange();
@@ -1522,7 +1634,11 @@
         const offset = reflowOffsetAt(ops, seg.left, seg.baseline);
         return { top: seg.top + offset, bottom: seg.bottom + offset, seg };
       });
-    const bottom = Math.max(geo.contentTop, lastRaster + shift, ...items.filter(item => item.kind !== 'span').map(item => item.y + item.h));
+    // Caixas e imagens soltas só contam se o texto as empurrou: uma figura solta
+    // que já ia até perto do rodapé não cria página de continuação.
+    const bottom = Math.max(geo.contentTop, lastRaster + shift, ...items
+      .filter(item => item.kind === 'view' || (item.kind === 'el' && item.y > item.element.y + 0.5))
+      .map(item => item.y + item.h));
 
     const height = Math.max(geo.base, bottom + 8);
     const canvas = document.createElement('canvas');
@@ -1890,7 +2006,9 @@
       let bottom = own.bottom > plan.ownStart ? own.bottom + plan.ownShift : y;
       const next = nextPdfNeighbor(index);
       let stream;
-      if (bottom > own.geo.limit + 0.5) {
+      // Página cujo desenho original já encosta no rodapé (capa com arcos, por
+      // exemplo) só transborda se o conteúdo crescer além do que já ocupava.
+      if (bottom > Math.max(own.geo.limit, own.origBottom) + 0.5) {
         stream = composeStream(own, plan, bottom);
         const split = streamSplit(stream, own.geo.limit, own.top, lineCache);
         const overflow = takeCarry(stream, split);
@@ -2698,7 +2816,7 @@
       .map(node => node.getBoundingClientRect())
       .filter(rect => rect.width > 0);
     if (!rects.length) return hideHoverBox();
-    const zoom = state.zoom || 1;
+    const zoom = viewScale();
     const origin = paper.getBoundingClientRect();
     const box = {
       left: (Math.min(...rects.map(r => r.left)) - origin.left) / zoom - 4,
@@ -2869,7 +2987,7 @@
   async function figureAtPoint(paper, event) {
     const page = getPage(paper.dataset.pageId);
     if (!page || !pdfDocument) return null;
-    const zoom = state.zoom || 1;
+    const zoom = viewScale();
     const origin = paper.getBoundingClientRect();
     const point = displayToSource(page, paper, (event.clientX - origin.left) / zoom, (event.clientY - origin.top) / zoom);
     if (!point) return null;
@@ -2981,7 +3099,23 @@
     $(`#paper-${CSS.escape(pageId)}`)?.classList.add('current-page');
     $$('.page-thumb').forEach(node => node.classList.toggle('active', node.dataset.pageId === pageId));
     updatePageSettingsUI();
+    updatePagesToggle();
     if (scroll) scrollToPage(pageId);
+  }
+
+  // Celular: botão "Páginas" da barra de baixo mostra "3/58" e abre a gaveta.
+  function updatePagesToggle() {
+    const label = $('#pagesToggleLabel');
+    if (!label) return;
+    const index = getCurrentPageIndex();
+    label.textContent = state.pages.length > 1 && index >= 0 ? `${index + 1}/${state.pages.length}` : 'Páginas';
+  }
+
+  function setPagesDrawer(open) {
+    const isOpen = Boolean(open) && state.pages.length > 0 && compactQuery.matches;
+    dom.app.classList.toggle('pages-open', isOpen);
+    $('#pagesToggleBtn')?.setAttribute('aria-expanded', String(isOpen));
+    if (isOpen) $('.page-thumb.active')?.scrollIntoView({ block: 'center' });
   }
 
   function updatePageSelectionUI() {
@@ -3062,16 +3196,25 @@
     rotateHandle.textContent = '↻';
     node.append(body, dragHandle, resizeHandle, rotateHandle);
 
+    const press = (event, drag, viaHandle) => {
+      if (state.mode !== 'edit' || event._elementPress) return;
+      event._elementPress = true;
+      const wasSelected = selectedElementId === element.id && node.classList.contains('selected');
+      // No toque, um elemento ainda não selecionado só se seleciona com um toque
+      // (dedo sai sem arrastar): passar o dedo por cima dele rola a página.
+      // Já selecionado, ele se arrasta.
+      if (event.pointerType === 'touch' && !wasSelected && !viaHandle) {
+        onTouchTap(event, () => selectElement(page.id, element.id, element.type !== 'text'));
+        return;
+      }
+      selectElement(page.id, element.id, element.type !== 'text');
+      if (drag) startElementDrag(event, page, element, node);
+    };
     node.addEventListener('pointerdown', event => {
-      if (state.mode !== 'edit') return;
-      selectElement(page.id, element.id, false);
-      if (event.target === dragHandle || (element.type !== 'text' && event.target === node)) startElementDrag(event, page, element, node);
+      const viaHandle = event.target === dragHandle;
+      press(event, viaHandle || (element.type !== 'text' && event.target === node), viaHandle);
     });
-    body.addEventListener('pointerdown', event => {
-      if (state.mode !== 'edit') return;
-      selectElement(page.id, element.id, false);
-      if (element.type !== 'text') startElementDrag(event, page, element, node);
-    });
+    body.addEventListener('pointerdown', event => press(event, element.type !== 'text', false));
     resizeHandle.addEventListener('pointerdown', event => startElementResize(event, page, element, node));
     rotateHandle.addEventListener('pointerdown', event => startElementRotate(event, page, element, node));
     if (element.reflow) {
@@ -3156,6 +3299,7 @@
     if (!page) return;
     setCurrentPage(page.id, false);
     const element = createTextElement(page, { y: findVisibleInsertionY(page) });
+    element.x = findVisibleInsertionX(page, element.w, element.x);
     addElementToCurrentPage(element);
     requestAnimationFrame(() => {
       const body = $(`.editor-element[data-element-id="${CSS.escape(element.id)}"] .element-body`);
@@ -3168,7 +3312,7 @@
     const page = getPage();
     if (!page) return;
     addElementToCurrentPage({
-      id: uid('cover'), type: 'rect', x: 80, y: findVisibleInsertionY(page), w: 240, h: 38,
+      id: uid('cover'), type: 'rect', x: findVisibleInsertionX(page, 240, 80), y: findVisibleInsertionY(page), w: 240, h: 38,
       z: state.nextZ++, opacity: 1, rotation: 0, fill: '#ffffff', border: 'none', radius: 0
     });
   }
@@ -3177,7 +3321,7 @@
     const page = getPage();
     if (!page) return;
     addElementToCurrentPage({
-      id: uid('highlight'), type: 'highlight', x: 80, y: findVisibleInsertionY(page), w: 250, h: 28,
+      id: uid('highlight'), type: 'highlight', x: findVisibleInsertionX(page, 250, 80), y: findVisibleInsertionY(page), w: 250, h: 28,
       z: state.nextZ++, opacity: .38, rotation: 0, fill: '#ffe45c', border: 'none', radius: 2
     });
   }
@@ -3187,8 +3331,23 @@
     if (!shell) return 90;
     const shellRect = shell.getBoundingClientRect();
     const workspaceRect = dom.workspace.getBoundingClientRect();
-    const visibleTop = clamp((workspaceRect.top - shellRect.top) / (state.zoom || 1) + 70, 40, page.height - 130);
+    const visibleTop = clamp((workspaceRect.top - shellRect.top) / viewScale() + 70, 40, page.height - 130);
     return visibleTop;
+  }
+
+  // Com zoom alto (celular), a página não cabe de lado: o elemento novo nasce
+  // na parte visível. Com a página inteira à vista, fica onde sempre ficou.
+  function findVisibleInsertionX(page, width, preferred) {
+    const shell = $(`#shell-${CSS.escape(page.id)}`);
+    if (!shell) return preferred;
+    const shellRect = shell.getBoundingClientRect();
+    const view = dom.workspace.getBoundingClientRect();
+    const zoom = viewScale();
+    const left = (Math.max(view.left, shellRect.left) - shellRect.left) / zoom;
+    const right = (Math.min(view.right, shellRect.right) - shellRect.left) / zoom;
+    if (right - left >= page.width - 1 || right <= left) return preferred;
+    if (preferred >= left + 8 && preferred + width <= right - 8) return preferred;
+    return clamp((left + right) / 2 - width / 2, 0, Math.max(0, page.width - width));
   }
 
   async function addImageFromFile(file, pageId = imageInsertTargetPageId || state.currentPageId) {
@@ -3204,7 +3363,7 @@
     const h = Math.max(40, dimensions.height * ratio);
     setCurrentPage(page.id, false);
     addElementToCurrentPage({
-      id: uid('image'), type: 'image', x: Math.max(30, (page.width - w) / 2), y: findVisibleInsertionY(page),
+      id: uid('image'), type: 'image', x: findVisibleInsertionX(page, w, Math.max(30, (page.width - w) / 2)), y: findVisibleInsertionY(page),
       w, h, z: state.nextZ++, opacity: 1, rotation: 0, src: dataUrl, alt: file.name || 'Imagem'
     });
   }
@@ -3262,9 +3421,17 @@
     const rect = node.getBoundingClientRect();
     const width = dom.pageFloatToolbar.offsetWidth || 220;
     const left = clamp(rect.left + rect.width / 2 - width / 2, 10, window.innerWidth - width - 10);
-    // Acima da alça de girar; se não couber, logo abaixo do elemento.
-    const above = rect.top - 82;
-    const top = above >= 64 ? above : Math.min(window.innerHeight - 50, rect.bottom + 14);
+    const toolbarHeight = dom.pageFloatToolbar.offsetHeight || 42;
+    const bottomBar = $('.toolbar-insert');
+    const limit = (bottomBar && getComputedStyle(bottomBar).position === 'fixed' ? bottomBar.getBoundingClientRect().top : window.innerHeight) - toolbarHeight - 8;
+    const topLimit = dom.workspace.getBoundingClientRect().top + 8;
+    // Acima da alça de girar (maior no toque); se não couber, logo abaixo.
+    const handle = $('.rotate-handle', node);
+    const handleRect = handle && getComputedStyle(handle).display !== 'none' ? handle.getBoundingClientRect() : null;
+    const highest = Math.min(rect.top, handleRect?.top ?? rect.top);
+    const lowest = Math.max(rect.bottom, handleRect?.bottom ?? rect.bottom);
+    const above = highest - toolbarHeight - 10;
+    const top = above >= topLimit ? above : clamp(lowest + 14, topLimit, limit);
     dom.pageFloatToolbar.style.left = `${left}px`;
     dom.pageFloatToolbar.style.top = `${top}px`;
   }
@@ -3283,6 +3450,8 @@
     }
     dom.formatBar.classList.remove('hidden');
     dom.formatBar._target = body;
+    document.body.classList.add('editing-text');
+    setPagesDrawer(false);
     positionFormatBar();
     syncFormatBarFromSelection();
   }
@@ -3290,6 +3459,7 @@
   function hideFormatBar() {
     dom.formatBar.classList.add('hidden');
     dom.formatBar._target = null;
+    document.body.classList.remove('editing-text');
   }
 
   // Fica centralizada logo abaixo da barra superior: nunca cobre o texto editado.
@@ -3347,8 +3517,32 @@
       type: 'drag', pointerId: event.pointerId, node, page, element,
       startX: event.clientX, startY: event.clientY, x: element.x, y: element.y
     };
+    listenPointerOperation();
+  }
+
+  // Ação de um toque com o dedo: só vale se o dedo sair quase no mesmo lugar e o
+  // navegador não tiver assumido o gesto para rolar (pointercancel).
+  function onTouchTap(event, action) {
+    const { pointerId, clientX, clientY } = event;
+    const done = end => {
+      if (end.pointerId !== pointerId) return;
+      window.removeEventListener('pointerup', done, true);
+      window.removeEventListener('pointercancel', done, true);
+      if (end.type === 'pointerup' && !multiTouch && Math.hypot(end.clientX - clientX, end.clientY - clientY) < 12) action(end);
+    };
+    window.addEventListener('pointerup', done, true);
+    window.addEventListener('pointercancel', done, true);
+  }
+
+  function listenPointerOperation() {
     window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', endPointerOperation, { once: true });
+    window.addEventListener('pointerup', onPointerOperationEnd);
+    window.addEventListener('pointercancel', onPointerOperationEnd);
+  }
+
+  function onPointerOperationEnd(event) {
+    if (pointerOperation && event.pointerId !== pointerOperation.pointerId) return;
+    endPointerOperation();
   }
 
   function startElementResize(event, page, element, node) {
@@ -3361,8 +3555,7 @@
       type: 'resize', pointerId: event.pointerId, node, page, element,
       startX: event.clientX, startY: event.clientY, w: element.w, h: element.h
     };
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', endPointerOperation, { once: true });
+    listenPointerOperation();
   }
 
   function startElementRotate(event, page, element, node) {
@@ -3378,8 +3571,7 @@
       type: 'rotate', pointerId: event.pointerId, node, page, element, cx, cy,
       startAngle: Math.atan2(event.clientY - cy, event.clientX - cx), rotation: Number(element.rotation) || 0
     };
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', endPointerOperation, { once: true });
+    listenPointerOperation();
   }
 
   function normalizeAngle(value) {
@@ -3402,7 +3594,7 @@
   }
 
   function onPointerMove(event) {
-    if (!pointerOperation) return;
+    if (!pointerOperation || event.pointerId !== pointerOperation.pointerId) return;
     const op = pointerOperation;
     if (op.type === 'rotate') {
       const angle = Math.atan2(event.clientY - op.cy, event.clientX - op.cx);
@@ -3434,8 +3626,13 @@
 
   function endPointerOperation() {
     window.removeEventListener('pointermove', onPointerMove);
-    if (pointerOperation && pdfDocument) scheduleFlowLayout();
+    window.removeEventListener('pointerup', onPointerOperationEnd);
+    window.removeEventListener('pointercancel', onPointerOperationEnd);
+    if (!pointerOperation) return;
+    const node = pointerOperation.node;
+    if (pdfDocument) scheduleFlowLayout();
     pointerOperation = null;
+    if (node?.isConnected && node.classList.contains('selected') && node.dataset.type !== 'text') positionFloatToolbar(node);
     scheduleSessionSave();
   }
 
@@ -3644,6 +3841,7 @@
         });
       }
       newState.currentPageId = newState.pages[0]?.id || null;
+      adaptZoomToScreen(newState);
       state = newState;
       updateProgress('Montando o editor…', 60);
       renderDocument({ scrollToCurrent: false });
@@ -3680,6 +3878,7 @@
     state.mode = 'edit';
     state.pages = Array.from({ length: pageCount }, () => createBlankPage({ marginPreset, lineHeight }));
     state.currentPageId = state.pages[0].id;
+    adaptZoomToScreen(state);
     dom.newDocumentDialog.close();
     renderDocument({ scrollToCurrent: false });
     await saveSessionNow();
@@ -4711,7 +4910,7 @@
           standardFontDataUrl: 'vendor/standard_fonts/'
         }).promise;
         softBoundaryCache.clear();
-      figureCache.clear();
+        figureCache.clear();
       } else pdfDocument = null;
       updateProgress('Montando editor…', 75);
       renderDocument({ scrollToCurrent: false });
@@ -4801,7 +5000,7 @@
           standardFontDataUrl: 'vendor/standard_fonts/'
         }).promise;
         softBoundaryCache.clear();
-      figureCache.clear();
+        figureCache.clear();
       } else pdfDocument = null;
       renderDocument({ scrollToCurrent: false });
       if (getPage()?.type === 'pdf') await ensurePdfPageRendered(state.currentPageId);
@@ -4859,6 +5058,129 @@
     }
   }
 
+  /* ── Celular: zoom com dois dedos, zoom de leitura e teclado ─────── */
+
+  // Começar a editar com o dedo um texto que aparece minúsculo na tela
+  // aproxima a página até a letra ficar legível (uns 15px na tela).
+  function ensureReadableZoom(body) {
+    if (!compactQuery.matches || !body?.isConnected || performance.now() - lastTouchTime > 6000) return;
+    const selection = window.getSelection();
+    let probe = selection?.rangeCount ? selection.getRangeAt(0).startContainer : null;
+    if (probe?.nodeType === Node.TEXT_NODE) probe = probe.parentElement;
+    if (!probe || !body.contains(probe)) probe = body;
+    const size = parseFloat(getComputedStyle(probe).fontSize) || 12;
+    if (size * state.zoom >= 11) return;
+    const target = clamp(15 / size, state.zoom, 1.6);
+    if (target < state.zoom + 0.02) return;
+    const view = dom.workspace.getBoundingClientRect();
+    const rect = body.getBoundingClientRect();
+    const near = point => point.x > rect.left - 24 && point.x < rect.right + 24 && point.y > rect.top - 24 && point.y < rect.bottom + 24;
+    const tap = lastTouchTap && performance.now() - lastTouchTap.time < 6000 && near(lastTouchTap) ? lastTouchTap : null;
+    // Âncora: onde o dedo tocou; sem isso (caixa nova), o começo do texto.
+    const x = tap ? tap.x : clamp(rect.left + 6, view.left + 8, view.right - 8);
+    const y = tap ? tap.y : clamp(rect.top + 6, view.top + 8, view.bottom - 8);
+    lastTouchTap = null;
+    zoomAround(target, 'manual', x, y);
+    requestAnimationFrame(keepCaretVisible);
+  }
+
+  // Mantém o cursor visível quando o teclado abre ou o zoom muda.
+  function keepCaretVisible() {
+    const active = document.activeElement;
+    if (!active?.isContentEditable || !dom.workspace.contains(active)) return;
+    const selection = window.getSelection();
+    if (!selection?.rangeCount || !active.contains(selection.getRangeAt(0).startContainer)) return;
+    const range = selection.getRangeAt(0);
+    const rect = range.getClientRects()[0] || range.getBoundingClientRect();
+    if (!rect || (!rect.top && !rect.bottom && !rect.left)) return;
+    const view = dom.workspace.getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const screenBottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+    const bar = dom.formatBar.classList.contains('hidden') ? 0 : dom.formatBar.getBoundingClientRect().top;
+    const bottom = Math.min(view.bottom, screenBottom, bar || Infinity) - 16;
+    const top = view.top + 16;
+    if (rect.bottom > bottom) dom.workspace.scrollTop += rect.bottom - bottom + 24;
+    else if (rect.top < top) dom.workspace.scrollTop -= top - rect.top + 24;
+    if (rect.right > view.right - 12) dom.workspace.scrollLeft += rect.right - view.right + 48;
+    else if (rect.left < view.left + 12) dom.workspace.scrollLeft -= view.left - rect.left + 48;
+  }
+
+  // Pinça com dois dedos: durante o gesto só a imagem é escalada (rápido);
+  // no fim o zoom é aplicado de verdade e o ponto entre os dedos fica no lugar.
+  function setupPinchZoom() {
+    const host = dom.pagesHost;
+    let pinch = null;
+    let frame = 0;
+    const center = touches => ({ x: (touches[0].clientX + touches[1].clientX) / 2, y: (touches[0].clientY + touches[1].clientY) / 2 });
+    const spread = touches => Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+    const paint = () => {
+      frame = 0;
+      if (!pinch) return;
+      const scale = pinch.scale;
+      pinchScale = scale;
+      const tx = pinch.mid.x - pinch.start.x + pinch.local.x * (1 - scale);
+      const ty = pinch.mid.y - pinch.start.y + pinch.local.y * (1 - scale);
+      host.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+    };
+    dom.workspace.addEventListener('touchstart', event => {
+      if (event.touches.length >= 2) multiTouch = true;
+      if (event.touches.length !== 2 || pinch || !state.pages.length || isExporting) return;
+      if (pointerOperation) endPointerOperation();
+      hideHoverBox();
+      const start = center(event.touches);
+      const rect = host.getBoundingClientRect();
+      pinch = {
+        start, mid: start, scale: 1, zoom: state.zoom, distance: Math.max(8, spread(event.touches)),
+        local: { x: start.x - rect.left, y: start.y - rect.top },
+        anchor: zoomAnchorAt(start.x, start.y)
+      };
+      host.style.transformOrigin = '0 0';
+      host.style.willChange = 'transform';
+    }, { passive: true });
+    dom.workspace.addEventListener('touchmove', event => {
+      if (!pinch || event.touches.length < 2) return;
+      if (event.cancelable) event.preventDefault();
+      const zoom = clamp(pinch.zoom * spread(event.touches) / pinch.distance, ZOOM_MIN, ZOOM_MAX);
+      pinch.scale = zoom / pinch.zoom;
+      pinch.mid = center(event.touches);
+      if (!frame) frame = requestAnimationFrame(paint);
+    }, { passive: false });
+    const finish = event => {
+      if (!event.touches.length) multiTouch = false;
+      if (!pinch || event.touches.length >= 2) return;
+      const done = pinch;
+      pinch = null;
+      cancelAnimationFrame(frame);
+      frame = 0;
+      host.style.transform = '';
+      host.style.transformOrigin = '';
+      host.style.willChange = '';
+      pinchScale = 1;
+      if (Math.abs(done.scale - 1) < 0.01) return;
+      setZoom(done.zoom * done.scale, 'manual');
+      restoreZoomAnchor(done.anchor, done.mid.x, done.mid.y);
+    };
+    dom.workspace.addEventListener('touchend', finish);
+    dom.workspace.addEventListener('touchcancel', finish);
+    window.addEventListener('pointerup', event => {
+      if (event.pointerType === 'touch') lastTouchTime = performance.now();
+    }, true);
+  }
+
+  // Teclado do celular: a barra de formatação fica logo acima dele, mesmo nos
+  // navegadores em que o teclado cobre a página em vez de encolhê-la.
+  function setupKeyboardInset() {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const update = () => {
+      const covered = viewport.scale > 1.01 ? 0 : Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop);
+      document.documentElement.style.setProperty('--kb', `${Math.round(covered)}px`);
+    };
+    viewport.addEventListener('resize', update);
+    viewport.addEventListener('scroll', update);
+    update();
+  }
+
   function closeMenus(except) {
     $$('.menu, .help-popover').forEach(menu => { if (menu !== except) menu.classList.add('hidden'); });
   }
@@ -4898,8 +5220,11 @@
     });
 
     $('#undoBtn').addEventListener('click', undoLastAction);
-    $('#zoomOutBtn').addEventListener('click', () => setZoom(state.zoom - .1));
-    $('#zoomInBtn').addEventListener('click', () => setZoom(state.zoom + .1));
+    $('#zoomOutBtn').addEventListener('click', () => zoomAround(state.zoom - .1, 'manual'));
+    $('#zoomInBtn').addEventListener('click', () => zoomAround(state.zoom + .1, 'manual'));
+    $('#zoomLabel').addEventListener('click', () => zoomAround(fitWidthZoom(), 'fit'));
+    $('#pagesToggleBtn').addEventListener('click', () => setPagesDrawer(!dom.app.classList.contains('pages-open')));
+    $('#drawerBackdrop').addEventListener('click', () => setPagesDrawer(false));
 
     $('#addPageBtn').addEventListener('click', () => addBlankPage(true));
     $('#duplicatePageBtn').addEventListener('click', duplicateCurrentPage);
@@ -4932,6 +5257,11 @@
     $('#underlineBtn').addEventListener('click', () => applyFormatting('underline'));
     $('#alignBtn').addEventListener('click', () => applyFormatting('align'));
     $('#textColor').addEventListener('input', event => applyFormatting('color', event.target.value));
+    $('#formatDoneBtn').addEventListener('click', () => {
+      document.activeElement?.blur?.();
+      window.getSelection()?.removeAllRanges();
+      clearSelection();
+    });
     $('#formatActionBtn').addEventListener('click', () => {
       const element = getElement()?.element;
       if (!element) return;
@@ -4949,6 +5279,10 @@
 
     // Clique no texto da página: vira editável com o cursor ali. Arrastar seleciona.
     dom.pagesHost.addEventListener('pointerup', event => {
+      if (event.pointerType === 'touch') {
+        if (multiTouch) return;
+        lastTouchTap = { x: event.clientX, y: event.clientY, time: performance.now() };
+      }
       if (event.button !== 0 || pointerOperation) return;
       const span = event.target.closest?.('.text-layer span');
       const dragged = window.getSelection();
@@ -4972,6 +5306,8 @@
     let hoverFrame = 0;
     dom.pagesHost.addEventListener('pointerover', event => {
       cancelAnimationFrame(hoverFrame);
+      // No toque não existe "passar por cima": o contorno ficaria preso na tela.
+      if (event.pointerType === 'touch') return;
       const span = event.target.closest?.('.text-layer span');
       const paper = !span && !event.buttons && !event.target.closest?.('.editor-element') ? event.target.closest?.('.paper') : null;
       hoverFrame = requestAnimationFrame(() => {
@@ -4983,7 +5319,7 @@
     // Sobre o fundo da página o pointerover não se repete: acompanha o movimento.
     let figureFrame = 0;
     dom.pagesHost.addEventListener('pointermove', event => {
-      if (event.buttons || event.target.closest?.('.text-layer span, .editor-element')) return;
+      if (event.pointerType === 'touch' || event.buttons || event.target.closest?.('.text-layer span, .editor-element')) return;
       const paper = event.target.closest?.('.paper');
       if (!paper || state.mode !== 'edit') return;
       cancelAnimationFrame(figureFrame);
@@ -5003,6 +5339,7 @@
       const body = event.target.closest?.('.element-body, .flow-editor');
       if (body && body.isContentEditable && body.classList.contains('element-body')) showFormatBar(body);
       else if (body?.classList.contains('flow-editor')) showFormatBar(body);
+      if (body?.isContentEditable) ensureReadableZoom(body);
     });
     document.addEventListener('focusout', event => {
       const next = event.relatedTarget;
@@ -5052,11 +5389,11 @@
       }
       if (modifier && (event.key === '=' || event.key === '+')) {
         event.preventDefault();
-        setZoom(state.zoom + .1);
+        zoomAround(state.zoom + .1, 'manual');
       }
       if (modifier && event.key === '-') {
         event.preventDefault();
-        setZoom(state.zoom - .1);
+        zoomAround(state.zoom - .1, 'manual');
       }
       if ((event.key === 'Delete' || event.key === 'Backspace') && selectedElementId && !inEditableField) {
         event.preventDefault();
@@ -5072,11 +5409,26 @@
     dom.workspace.addEventListener('wheel', event => {
       if (!event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
-      setZoom(state.zoom + (event.deltaY < 0 ? .1 : -.1));
+      zoomAround(state.zoom + (event.deltaY < 0 ? .1 : -.1), 'manual', event.clientX, event.clientY);
     }, { passive: false });
+    setupPinchZoom();
+    setupKeyboardInset();
 
-    // O zoom do navegador e a troca de monitor mudam o devicePixelRatio.
-    window.addEventListener('resize', schedulePdfRerender);
+    // O zoom do navegador e a troca de monitor mudam o devicePixelRatio; girar
+    // o celular muda a largura (o zoom "ajustado à largura" acompanha).
+    let refitTimer = 0;
+    window.addEventListener('resize', () => {
+      schedulePdfRerender();
+      clearTimeout(refitTimer);
+      refitTimer = setTimeout(() => {
+        if (!compactQuery.matches) setPagesDrawer(false);
+        if (state.zoomFit && state.pages.length && !isExporting) {
+          const fit = fitWidthZoom();
+          if (Math.abs(fit - state.zoom) > 0.005) zoomAround(fit, 'fit');
+        }
+        keepCaretVisible();
+      }, 140);
+    });
 
     let dragDepth = 0;
     window.addEventListener('dragenter', event => {

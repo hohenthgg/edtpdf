@@ -11,7 +11,18 @@ Editor de PDF que roda inteiro no navegador, pensado para ser o mais simples pos
 5. **Imagens e desenhos do PDF**: passe o mouse sobre uma figura (aparece um contorno tracejado) e clique. Ela vira uma imagem solta, que dá para **arrastar, redimensionar e girar** (pela alça redonda acima dela, com Shift para ir de 15 em 15°, ou pelo botão **Girar**, de 90 em 90°). O lugar original fica vazio.
 6. **Baixar → PDF** gera o arquivo final, **com texto de verdade** (selecionável, pesquisável e legível por outros programas e IAs). Também dá para baixar uma página HTML ou o projeto editável (.json).
 
-Outros recursos: inserir caixas de texto, imagens, áreas de cobertura e realces (todos podem ser girados); reorganizar, duplicar e excluir páginas; criar um documento A4 em branco; desfazer com Ctrl+Z; zoom com Ctrl + rolagem. A sessão fica salva no navegador.
+Outros recursos: inserir caixas de texto, imagens, áreas de cobertura e realces (todos podem ser girados); reorganizar, duplicar e excluir páginas; criar um documento A4 em branco; desfazer com Ctrl+Z; zoom com Ctrl + rolagem (clicar na porcentagem ajusta à largura). A sessão fica salva no navegador.
+
+## No celular
+
+O editor se adapta a telas pequenas (testado no tamanho de um Samsung Galaxy A5: 360 × 640, Chrome e Samsung Internet):
+
+- A página abre **ajustada à largura da tela**. Para aproximar ou afastar, **pince com dois dedos** ou use − e +; tocar na porcentagem volta a ajustar à largura (e o ajuste acompanha quando o celular é girado).
+- As ferramentas (**Texto, Imagem, Cobrir, Realce**) ficam numa barra embaixo, ao alcance do polegar. O botão da esquerda mostra a página atual (por exemplo, *3/58*) e abre a **gaveta de páginas**, com as miniaturas e as ações de página.
+- **Toque num texto** para editar. Se a letra estiver pequena demais na tela, a página se aproxima sozinha até ficar legível. A barra de formatação fica logo acima do teclado; **Pronto** encerra a edição.
+- **Imagens, caixas e figuras**: o primeiro toque seleciona (passar o dedo por cima continua rolando a página); depois de selecionada, arraste com o dedo. As alças de redimensionar e girar ficam maiores no toque.
+- Para economizar memória, as páginas longe da tela são liberadas e redesenhadas quando voltam a aparecer.
+- *Baixar → PDF* salva o arquivo na pasta de downloads do aparelho.
 
 ## Como abrir no Windows
 
@@ -165,3 +176,4 @@ As licenças estão na pasta `vendor/licenses`.
 - Números de página impressos no PDF não são renumerados quando uma página nova é inserida antes de uma seção.
 - Rótulos com letras espaçadas e textos dentro de desenhos não são editáveis (continuam texto no PDF exportado); cabeçalho e rodapé não são editáveis como texto.
 - A detecção de figuras procura imagens e desenhos com curvas; quadros cheios de texto (tabelas, caixas de destaque) continuam sendo texto.
+- No celular não há "selecionar e digitar por cima" com o teclado virtual: toque no texto para editar o bloco e use a seleção dentro dele.

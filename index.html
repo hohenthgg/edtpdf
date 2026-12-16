@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#ffffff">
   <title>Natural PDF Studio</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234fb8a8'/%3E%3Ctext x='16' y='22' font-family='Georgia,serif' font-size='18' font-weight='bold' text-anchor='middle' fill='%230d1412'%3EN%3C/text%3E%3C/svg%3E">
@@ -20,6 +20,7 @@
       </div>
 
       <div class="toolbar toolbar-insert doc-only" role="toolbar" aria-label="Inserir">
+        <button id="pagesToggleBtn" class="tool-btn mobile-only" title="Ver as páginas" aria-expanded="false"><span class="ico">☰</span><span id="pagesToggleLabel">Páginas</span></button>
         <button id="addTextBtn" class="tool-btn" title="Inserir uma caixa de texto"><span class="ico">T</span>Texto</button>
         <button id="addImageBtn" class="tool-btn" title="Inserir uma imagem"><span class="ico">▧</span>Imagem</button>
         <button id="addWhiteoutBtn" class="tool-btn" title="Cobrir uma área da página"><span class="ico">▭</span>Cobrir</button>
@@ -30,7 +31,7 @@
         <button id="undoBtn" class="icon-btn doc-only" title="Desfazer (Ctrl+Z)">↶</button>
         <div class="zoom doc-only">
           <button id="zoomOutBtn" class="icon-btn" title="Diminuir zoom">−</button>
-          <span id="zoomLabel" class="zoom-label">100%</span>
+          <button id="zoomLabel" class="zoom-label" title="Ajustar à largura da tela">100%</button>
           <button id="zoomInBtn" class="icon-btn" title="Aumentar zoom">+</button>
         </div>
         <div class="menu-wrap">
@@ -53,7 +54,8 @@
       </div>
     </header>
 
-    <aside class="left-panel">
+    <div id="drawerBackdrop" class="drawer-backdrop" aria-hidden="true"></div>
+    <aside class="left-panel" aria-label="Páginas">
       <div class="panel-heading">
         <strong>Páginas <span id="pageCountLabel">0</span></strong>
         <button id="addPageBtn" class="icon-btn" title="Adicionar uma página em branco depois desta">+</button>
@@ -72,8 +74,8 @@
         <div class="empty-card">
           <div class="drop-zone" id="dropZone">
             <div class="drop-icon">PDF</div>
-            <h1>Arraste um PDF para cá</h1>
-            <p>ou</p>
+            <h1><span class="for-mouse">Arraste um PDF para cá</span><span class="for-touch">Abra um PDF para editar</span></h1>
+            <p class="for-mouse">ou</p>
             <div class="empty-actions">
               <button id="emptyOpenPdfBtn" class="primary large">Escolher PDF</button>
               <button id="emptyNewDocumentBtn" class="large">Documento em branco</button>
@@ -85,8 +87,9 @@
             <button id="discardSessionBtn" class="text-btn">Descartar</button>
           </div>
           <ul class="empty-tips">
-            <li><b>Clique em qualquer texto</b> para editar ali mesmo.</li>
-            <li><b>Selecione e digite</b> por cima, ou apague com Delete.</li>
+            <li><b><span class="for-mouse">Clique</span><span class="for-touch">Toque</span> em qualquer texto</b> para editar ali mesmo.</li>
+            <li class="for-mouse"><b>Selecione e digite</b> por cima, ou apague com Delete.</li>
+            <li class="for-touch"><b>Pince com dois dedos</b> para aproximar ou afastar a página.</li>
             <li>Se o texto crescer, <b>as linhas passam para a próxima página</b>.</li>
             <li>Tudo acontece no seu navegador: o PDF não é enviado a lugar nenhum.</li>
           </ul>
@@ -96,6 +99,7 @@
     </main>
 
     <div id="formatBar" class="format-bar hidden" role="toolbar" aria-label="Formatação do texto">
+      <button id="formatDoneBtn" class="primary format-done mobile-only" title="Terminar a edição e fechar o teclado">Pronto</button>
       <select id="fontFamily" title="Fonte">
         <option value="">Fonte</option>
         <option value="Noto Serif">Noto Serif</option>
@@ -126,13 +130,14 @@
 
     <div id="helpPopover" class="help-popover hidden" role="dialog" aria-label="Como usar">
       <h3>Como usar</h3>
-      <p><b>Editar texto do PDF:</b> clique no texto. O bloco inteiro vira editável, com a mesma fonte.</p>
-      <p><b>Substituir ou apagar:</b> selecione com o mouse e digite por cima, ou aperte Delete.</p>
+      <p><b>Editar texto do PDF:</b> <span class="for-mouse">clique</span><span class="for-touch">toque</span> no texto. O bloco inteiro vira editável, com a mesma fonte.</p>
+      <p class="for-mouse"><b>Substituir ou apagar:</b> selecione com o mouse e digite por cima, ou aperte Delete.</p>
+      <p class="for-touch"><b>Zoom:</b> pince com dois dedos, ou use − e +. Tocar na porcentagem ajusta a página à largura da tela.</p>
       <p><b>Páginas:</b> se o texto crescer, as linhas passam para a página seguinte; se diminuir, sobem de volta. Cabeçalho e rodapé ficam no lugar.</p>
-      <p><b>Imagens e desenhos:</b> clique numa figura do PDF para soltá-la; depois arraste, redimensione ou gire (alça redonda ou botão Girar).</p>
+      <p><b>Imagens e desenhos:</b> <span class="for-mouse">clique</span><span class="for-touch">toque</span> numa figura do PDF para soltá-la; depois arraste, redimensione ou gire (alça redonda ou botão Girar).<span class="for-touch"> No celular, o primeiro toque seleciona e o segundo arrasta, assim a página continua rolando.</span></p>
       <p><b>Baixar PDF:</b> o arquivo sai com texto de verdade, selecionável e pesquisável.</p>
-      <p><b>Atalhos:</b> <kbd>Ctrl</kbd>+<kbd>Z</kbd> desfaz · <kbd>Ctrl</kbd>+<kbd>S</kbd> salva no navegador · <kbd>Ctrl</kbd>+rolagem dá zoom · <kbd>Esc</kbd> sai da edição.</p>
-      <p class="muted">Nada é enviado para servidores: o PDF fica no seu computador.</p>
+      <p class="for-mouse"><b>Atalhos:</b> <kbd>Ctrl</kbd>+<kbd>Z</kbd> desfaz · <kbd>Ctrl</kbd>+<kbd>S</kbd> salva no navegador · <kbd>Ctrl</kbd>+rolagem dá zoom · <kbd>Esc</kbd> sai da edição.</p>
+      <p class="muted">Nada é enviado para servidores: o PDF fica no seu aparelho.</p>
     </div>
   </div>
 
